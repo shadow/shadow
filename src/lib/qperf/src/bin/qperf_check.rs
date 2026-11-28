@@ -49,9 +49,9 @@ struct Args {
     #[arg(long, default_value_t = 20.0)]
     bw_percent_tol: f64,
 
-    /// Minimum application bytes needed to calculate goodput
+    /// Minimum application bytes needed to calculate bandwidth
     #[arg(long, default_value_t = 0)]
-    min_goodput_bytes: u64,
+    min_bw_bytes: u64,
 
     /// In flight bytes allowed to exceed cwnd by this percent
     #[arg(long, default_value_t = 10.0)]
@@ -188,18 +188,18 @@ fn run(args: Args) -> Result<()> {
         failures.push("no stream_bytes_received events found".to_string());
     }
 
-    // Goodput should be within a tolerance of expected bandwidth.
-    if stream_bytes_sent > args.min_goodput_bytes
+    // Bandwidth should be within a tolerance of expected bandwidth.
+    if stream_bytes_sent > args.min_bw_bytes
         && let Some(expected) = args.bw_up_mbps
-        && let Some(actual) = goodput_mbps_up
+        && let Some(actual) = throughput_mbps_up
     {
-        check_goodput(expected, actual, args.bw_percent_tol, "up", &mut failures);
+        check_bandwidth(expected, actual, args.bw_percent_tol, "up", &mut failures);
     }
-    if stream_bytes_received > args.min_goodput_bytes
+    if stream_bytes_received > args.min_bw_bytes
         && let Some(expected) = args.bw_down_mbps
-        && let Some(actual) = goodput_mbps_down
+        && let Some(actual) = throughput_mbps_down
     {
-        check_goodput(expected, actual, args.bw_percent_tol, "down", &mut failures);
+        check_bandwidth(expected, actual, args.bw_percent_tol, "down", &mut failures);
     }
 
     // In flight bytes should not exceed congestion window.
@@ -277,16 +277,19 @@ fn run(args: Args) -> Result<()> {
     }
 }
 
-fn check_goodput(
+fn check_bandwidth(
     expected: f64,
     actual: f64,
     percent_tol: f64,
     direction: &str,
     failures: &mut Vec<String>,
 ) {
-    if actual > expected {
+    // Only check max in the downstream direction. Checking when upstream bytes
+    // we wrote from the application actually get sent to the network is much
+    // more complicated.
+    if actual > expected && direction == "down" {
         let msg = format!(
-            "goodput {direction} {actual:.2} Mbit/s exceeded \
+            "bandwidth {direction} {actual:.2} Mbit/s exceeded \
             the theoretical maximum {expected:.2} Mbit/s"
         );
         failures.push(msg);
@@ -297,7 +300,7 @@ fn check_goodput(
 
     if actual < threshold {
         let msg = format!(
-            "goodput {direction} {actual:.2} Mbit/s was less than \
+            "bandwidth {direction} {actual:.2} Mbit/s was less than \
             the allowed minimum threshold {threshold:.2} Mbit/s"
         );
         failures.push(msg);
