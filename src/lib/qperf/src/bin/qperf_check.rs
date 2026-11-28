@@ -858,7 +858,7 @@ impl TryFrom<Event> for Metrics {
                 if let Some(val) = event.get_f64("min_rtt") {
                     metrics.push(Metric::RttMin(val));
                 }
-                if let Some(val) = event.get_f64("min_rtt") {
+                if let Some(val) = event.get_f64("latest_rtt") {
                     metrics.push(Metric::RttLatest(val));
                 }
                 if let Some(val) = event.get_f64("smoothed_rtt") {
