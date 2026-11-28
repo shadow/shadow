@@ -1,3 +1,4 @@
+use std::io::BufWriter;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -93,8 +94,9 @@ pub fn enable_quic_qlog(
     let file = std::fs::File::create(sqlog_path)?;
 
     // Configure the connection to store performance stats in the file.
+    const QLOG_BUF_CAPACITY: usize = 8 * 1024 * 1024;
     conn.set_qlog(
-        Box::new(file),
+        Box::new(BufWriter::with_capacity(QLOG_BUF_CAPACITY, file)),
         format!("{role}-trace"),
         format!("Quic {role} perf test"),
     );
