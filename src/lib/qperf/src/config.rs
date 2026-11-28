@@ -67,12 +67,14 @@ pub fn init_quic_config() -> anyhow::Result<Config> {
     config.set_cc_algorithm(quiche::CongestionControlAlgorithm::CUBIC);
 
     // Allow stream data to be transferred.
-    config.set_initial_max_streams_bidi(1);
-    config.set_initial_max_streams_uni(1);
-    config.set_initial_max_data(1_000_000);
-    config.set_initial_max_stream_data_bidi_local(1_000_000);
-    config.set_initial_max_stream_data_bidi_remote(1_000_000);
-    config.set_initial_max_stream_data_uni(1_000_000);
+    const N_STREAMS: u64 = 1;
+    config.set_initial_max_streams_bidi(N_STREAMS);
+    config.set_initial_max_streams_uni(N_STREAMS);
+    const MAX_WINDOW: u64 = 1_000_000;
+    config.set_initial_max_data(MAX_WINDOW);
+    config.set_initial_max_stream_data_bidi_local(MAX_WINDOW);
+    config.set_initial_max_stream_data_bidi_remote(MAX_WINDOW);
+    config.set_initial_max_stream_data_uni(MAX_WINDOW);
 
     // No need to support session resumption.
     config.set_disable_active_migration(true);
