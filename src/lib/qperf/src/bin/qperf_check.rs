@@ -93,7 +93,6 @@ fn run(args: Args) -> Result<()> {
     let packets_sent = metrics.packets_sent();
     let packets_received = metrics.packets_received();
     let packets_lost = metrics.packets_lost();
-    let packets_retransmitted = metrics.packets_retransmitted();
     let network_bytes_sent = metrics.network_bytes_sent();
     let network_bytes_received = metrics.network_bytes_received();
     let stream_bytes_sent = metrics.stream_bytes_sent();
@@ -226,7 +225,6 @@ fn run(args: Args) -> Result<()> {
         "packets_sent": packets_sent,
         "packets_received": packets_received,
         "packets_lost": packets_lost,
-        "packets_retransmitted": packets_retransmitted,
         "network_bytes_sent": network_bytes_sent,
         "network_bytes_received": network_bytes_received,
         "stream_bytes_sent": stream_bytes_sent,
@@ -486,7 +484,6 @@ enum Metric {
     PacketSent,
     PacketReceived,
     PacketLost,
-    PacketRetransmitted,
     NetworkBytesSent(u64, Duration),
     NetworkBytesReceived(u64, Duration),
     StreamBytesSent(u64, Duration),
@@ -612,13 +609,6 @@ impl Metrics {
     fn packets_lost(&self) -> usize {
         self.sum_by(|m| match m {
             Metric::PacketLost => Some(1),
-            _ => None,
-        })
-    }
-
-    fn packets_retransmitted(&self) -> usize {
-        self.sum_by(|m| match m {
-            Metric::PacketRetransmitted => Some(1),
             _ => None,
         })
     }
@@ -878,14 +868,6 @@ impl TryFrom<Event> for Metrics {
                 }
             }
 
-            "quic:packet_lost" => {
-                metrics.push(Metric::PacketLost);
-            }
-
-            "quic:packet_retransmitted" => {
-                metrics.push(Metric::PacketRetransmitted);
-            }
-
             "quic:recovery_metrics_updated" => {
                 if let Some(val) = event.get_f64("min_rtt") {
                     metrics.push(Metric::RttMin(val));
@@ -913,6 +895,16 @@ impl TryFrom<Event> for Metrics {
                 }
                 if let Some(val) = event.get_u64("pto_count") {
                     metrics.push(Metric::ProbeTimeout(val));
+                }
+                if let Some(val) = event
+                    .data
+                    .get("cf_lost_packets")
+                    .and_then(|v| v.get("delta"))
+                    .and_then(Value::as_u64)
+                {
+                    for _ in 0..val {
+                        metrics.push(Metric::PacketLost);
+                    }
                 }
             }
 
