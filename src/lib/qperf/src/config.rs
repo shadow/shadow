@@ -1,6 +1,7 @@
 use std::io::BufWriter;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 use quiche::{Config, Connection};
@@ -51,11 +52,14 @@ pub struct CommonArgs {
         default_value = "./qperf-trace.sqlog"
     )]
     pub sqlog_path: PathBuf,
+    /// The initial RTT to set in new connections.
+    #[arg(short, long, value_name = "MSEC")]
+    pub initial_rtt_msec: Option<u64>,
 }
 
 /// Create a new quic config. Both the client and server should use this to
 /// ensure protocol alignment.
-pub fn init_quic_config() -> anyhow::Result<Config> {
+pub fn init_quic_config(args: &CommonArgs) -> anyhow::Result<Config> {
     // Synchronize the client and server protocol versions.
     let mut config = Config::new(quiche::PROTOCOL_VERSION)?;
     config.set_application_protos(&[b"quic-perf-test-shadow"])?;
@@ -81,6 +85,10 @@ pub fn init_quic_config() -> anyhow::Result<Config> {
 
     // After our transfer finishes, close the idle connection.
     config.set_max_idle_timeout(1_000); // 1 sec
+
+    if let Some(msec) = args.initial_rtt_msec {
+        config.set_initial_rtt(Duration::from_millis(msec));
+    }
 
     Ok(config)
 }
