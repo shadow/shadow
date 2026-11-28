@@ -12,7 +12,7 @@ pub fn run(args: ClientArgs) -> anyhow::Result<()> {
     let peer = args.connect;
 
     // Set up quic config.
-    let config = config::init_quic_config()?;
+    let config = config::init_quic_config(&args.common)?;
 
     // Initiate quic connection in client mode.
     let mgr = smol::block_on(ConnectionManager::connect(
