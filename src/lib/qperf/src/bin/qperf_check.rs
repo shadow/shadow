@@ -450,12 +450,14 @@ impl Event {
             .and_then(|raw| raw.get("length").and_then(Value::as_u64))
     }
 
-    // Get the total payload length across all frames in the packet.
-    fn get_frames_raw_payload_length(&self) -> Option<u64> {
+    // Get the total stream payload length across all stream frames in the
+    // packet.
+    fn get_stream_payload_length(&self) -> Option<u64> {
         let frames = self.data.get("frames")?.as_array()?;
 
-        let total_payload_len = frames
+        let total_payload_len: u64 = frames
             .iter()
+            .filter(|frame| frame.get("frame_type").and_then(Value::as_str) == Some("stream"))
             .filter_map(|frame| {
                 frame
                     .get("raw")
@@ -463,7 +465,7 @@ impl Event {
             })
             .sum();
 
-        Some(total_payload_len)
+        (total_payload_len > 0).then_some(total_payload_len)
     }
 
     fn get_f64(&self, key: &str) -> Option<f64> {
@@ -831,7 +833,7 @@ impl TryFrom<Event> for Metrics {
                 if let Some(len) = event.get_raw_length() {
                     metrics.push(Metric::NetworkBytesSent(len, event.time()))
                 }
-                if let Some(len) = event.get_frames_raw_payload_length() {
+                if let Some(len) = event.get_stream_payload_length() {
                     metrics.push(Metric::StreamBytesSent(len, event.time()))
                 }
             }
@@ -841,7 +843,7 @@ impl TryFrom<Event> for Metrics {
                 if let Some(len) = event.get_raw_length() {
                     metrics.push(Metric::NetworkBytesReceived(len, event.time()))
                 }
-                if let Some(len) = event.get_frames_raw_payload_length() {
+                if let Some(len) = event.get_stream_payload_length() {
                     metrics.push(Metric::StreamBytesReceived(len, event.time()))
                 }
             }
