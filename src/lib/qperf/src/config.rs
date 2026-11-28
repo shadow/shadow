@@ -67,10 +67,10 @@ pub fn init_quic_config() -> anyhow::Result<Config> {
     config.set_cc_algorithm(quiche::CongestionControlAlgorithm::CUBIC);
 
     // Allow stream data to be transferred.
-    const N_STREAMS: u64 = 1;
+    const N_STREAMS: u64 = 1000;
     config.set_initial_max_streams_bidi(N_STREAMS);
     config.set_initial_max_streams_uni(N_STREAMS);
-    const MAX_WINDOW: u64 = 1_000_000;
+    const MAX_WINDOW: u64 = 64 * 1024 * 1024; // 64 MiB
     config.set_initial_max_data(MAX_WINDOW);
     config.set_initial_max_stream_data_bidi_local(MAX_WINDOW);
     config.set_initial_max_stream_data_bidi_remote(MAX_WINDOW);
@@ -80,7 +80,7 @@ pub fn init_quic_config() -> anyhow::Result<Config> {
     config.set_disable_active_migration(true);
 
     // After our transfer finishes, close the idle connection.
-    config.set_max_idle_timeout(1_000);
+    config.set_max_idle_timeout(1_000); // 1 sec
 
     Ok(config)
 }
