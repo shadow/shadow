@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use quiche::{Config, Connection};
 
 /// Runs a quic-based performance test between a quic client and a quic server.
@@ -55,6 +55,32 @@ pub struct CommonArgs {
     /// The initial RTT to set in new connections.
     #[arg(short, long, value_name = "MSEC")]
     pub initial_rtt_msec: Option<u64>,
+    /// The congestion control algorithm to set in new connections.
+    #[arg(
+        short = 'a',
+        long,
+        value_enum,
+        value_name = "CCALG",
+        default_value = "cubic"
+    )]
+    pub cc_algorithm: CongestionControlAlgorithm,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
+pub enum CongestionControlAlgorithm {
+    Bbr,
+    Cubic,
+    Reno,
+}
+
+impl From<CongestionControlAlgorithm> for quiche::CongestionControlAlgorithm {
+    fn from(value: CongestionControlAlgorithm) -> Self {
+        match value {
+            CongestionControlAlgorithm::Bbr => quiche::CongestionControlAlgorithm::Bbr2Gcongestion,
+            CongestionControlAlgorithm::Cubic => quiche::CongestionControlAlgorithm::CUBIC,
+            CongestionControlAlgorithm::Reno => quiche::CongestionControlAlgorithm::Reno,
+        }
+    }
 }
 
 /// Create a new quic config. Both the client and server should use this to
@@ -68,7 +94,7 @@ pub fn init_quic_config(args: &CommonArgs) -> anyhow::Result<Config> {
     config.verify_peer(false);
 
     // Set the congestion control algorithm.
-    config.set_cc_algorithm(quiche::CongestionControlAlgorithm::CUBIC);
+    config.set_cc_algorithm(args.cc_algorithm.into());
 
     // Allow stream data to be transferred.
     const N_STREAMS: u64 = 1000;
