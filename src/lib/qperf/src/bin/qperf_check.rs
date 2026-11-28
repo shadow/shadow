@@ -736,28 +736,58 @@ impl Metrics {
         }
     }
 
-    fn mbit_per_sec_by<F>(&self, extract: F) -> Option<f64>
+    /// Computes throughput/goodput in Mbit/s between cumulative byte quantiles
+    /// `q_start` and `q_end`.
+    ///
+    /// `q_start` and `q_end` should both be given in the range `0.0..=1.0`,
+    /// where `q_start < q_end`.
+    fn mbit_per_sec_q_range_by<F>(&self, q_start: f64, q_end: f64, extract: F) -> Option<f64>
     where
         F: Fn(&Metric) -> Option<(u64, Duration)>,
     {
-        let mut first: Option<Duration> = None;
-        let mut last: Option<Duration> = None;
-        let mut bytes: usize = 0;
+        if !(0.0..1.0).contains(&q_start) || !(0.0..=1.0).contains(&q_end) || q_start >= q_end {
+            return None;
+        }
 
-        for metric in self.metrics.iter() {
-            if let Some((b, t)) = extract(metric) {
-                // Keep a sum of the bytes.
-                bytes += b as usize;
+        let mut samples: Vec<(u64, Duration)> = self
+            .metrics
+            .iter()
+            .filter_map(extract)
+            .filter(|(b, _)| *b > 0)
+            .collect();
 
-                // Keep track of the min time.
-                first = Some(first.map_or(t, |f| f.min(t)));
+        if samples.len() < 2 {
+            return None;
+        }
 
-                // Keep track of the last time.
-                last = Some(last.map_or(t, |f| f.max(t)));
+        samples.sort_by_key(|(_, t)| *t);
+
+        let total_bytes: u64 = samples.iter().map(|(b, _)| *b).sum();
+        let start_target = ((total_bytes as f64) * q_start).round() as u64;
+        let end_target = ((total_bytes as f64) * q_end).round() as u64;
+
+        let mut cum_bytes = 0u64;
+
+        let mut t_range_start: Option<Duration> = None;
+        let mut t_range_end: Option<Duration> = None;
+        let mut cum_bytes_in_range = 0u64;
+
+        for (b, t) in samples {
+            cum_bytes += b;
+            if t_range_start.is_none() {
+                if cum_bytes >= start_target {
+                    t_range_start = Some(t);
+                }
+            } else if t_range_end.is_none() {
+                cum_bytes_in_range += b;
+                if cum_bytes >= end_target {
+                    t_range_end = Some(t);
+                    break;
+                }
             }
         }
 
-        let (Some(first), Some(last)) = (first, last) else {
+        let (Some(first), Some(last)) = (t_range_start, t_range_end) else {
             return None;
         };
 
@@ -766,34 +796,34 @@ impl Metrics {
             return None;
         }
 
-        let mbit = (bytes * 8) as f64 / 1_000_000.0;
+        let mbit = (cum_bytes_in_range * 8) as f64 / 1_000_000.0;
 
         Some(mbit / duration_secs)
     }
 
     fn goodput_mbps_up(&self) -> Option<f64> {
-        self.mbit_per_sec_by(|m| match m {
+        self.mbit_per_sec_q_range_by(0.50, 0.95, |m| match m {
             Metric::StreamBytesSent(b, t) => Some((*b, *t)),
             _ => None,
         })
     }
 
     fn goodput_mbps_down(&self) -> Option<f64> {
-        self.mbit_per_sec_by(|m| match m {
+        self.mbit_per_sec_q_range_by(0.50, 0.95, |m| match m {
             Metric::StreamBytesReceived(b, t) => Some((*b, *t)),
             _ => None,
         })
     }
 
     fn throughput_mbps_up(&self) -> Option<f64> {
-        self.mbit_per_sec_by(|m| match m {
+        self.mbit_per_sec_q_range_by(0.50, 0.95, |m| match m {
             Metric::NetworkBytesSent(b, t) => Some((*b, *t)),
             _ => None,
         })
     }
 
     fn throughput_mbps_down(&self) -> Option<f64> {
-        self.mbit_per_sec_by(|m| match m {
+        self.mbit_per_sec_q_range_by(0.50, 0.95, |m| match m {
             Metric::NetworkBytesReceived(b, t) => Some((*b, *t)),
             _ => None,
         })
