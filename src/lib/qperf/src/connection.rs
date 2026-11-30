@@ -52,8 +52,8 @@ pub struct ConnectionManager {
 
 /// Internal event that drives the async I/O loop.
 ///
-/// The enum is used by [`ConnectionManager::next`] to report which of multiple
-/// concurrent asynchronous events completed first.
+/// The enum is used to report which of multiple concurrent asynchronous events
+/// completed first.
 enum Event {
     /// A UDP packet was successfully transmitted. The contained value is the
     /// number of bytes written via [`smol::net::UdpSocket::send_to`].
@@ -276,13 +276,10 @@ impl ConnectionManager {
     }
 
     /// Pulls pending UDP data from the QUIC connection into [`Self::send_buf`].
+    /// If data was written to the buffer, the information needed to send the
+    /// data is returned.
     ///
-    /// If [`Self::next_send`] is [`Some`], we already have UDP data that needs
-    /// to be sent to the network and this function does nothing. If
-    /// [`Self::next_send`] is [`None`], our [`Self::send_buf`] is clear and we
-    /// ask QUIC to add to it, cacheing the corresponding length and
-    /// [`quiche::SendInfo`] in [`Self::next_send`] to inform our
-    /// [`smol::net::UdpSocket::send_to`] call later.
+    /// Note: this destructively overwrites data currently in the send buffer.
     fn fill_send_buf(&mut self) -> anyhow::Result<Option<SendBufInfo>> {
         match self.conn.send(&mut *self.send_buf) {
             Ok(info) => Ok(Some(info.into())),
