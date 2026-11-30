@@ -12,8 +12,9 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Instant;
 
-use futures::future::{Either, FutureExt};
+use futures::future::FutureExt;
 use quiche::{Config, Connection, ConnectionId, RecvInfo, SendInfo};
 use rand::RngExt;
 use smol::Timer;
@@ -44,11 +45,9 @@ pub struct ConnectionManager {
     /// Static, fixed-size buffer to hold outbound UDP packets from QUIC until
     /// we transfer them to the kernel/network.
     send_buf: Box<[u8; BUF_CAPACITY]>,
-    /// If we have a UDP packet that needs to be sent out, this holds the length
-    /// of the packet within our `send_buf` and the [`quiche::SendInfo`] from
-    /// QUIC. (The range of bytes that make up the packet in [`Self::send_buf`]
-    /// is [0..length).)
-    next_send: Option<(usize, SendInfo)>,
+    /// If we have a UDP packet that needs to be sent out, this holds the info
+    /// needed to send the data on the socket.
+    pending_send: Option<SendBufInfo>,
 }
 
 /// Internal event that drives the async I/O loop.
@@ -66,6 +65,30 @@ enum Event {
     /// QUIC reported that a timeout elapsed and
     /// [`quiche::Connection::on_timeout`] should be invoked.
     TimedOut,
+}
+
+/// The information needed to execute `socket.send_to()`. This information
+/// applies to the data currently in the connection manager's send buffer.
+#[derive(Copy, Clone, Debug)]
+struct SendBufInfo {
+    /// The peer address to which we send the data.
+    to: SocketAddr,
+    /// We should wait until this time to send the bytes to follow the pacing
+    /// request from QUIC's congestion control algorithm.
+    at: Instant,
+    /// The number of bytes we should send from the front of the send buffer.
+    len: usize,
+}
+
+impl From<(usize, SendInfo)> for SendBufInfo {
+    fn from(value: (usize, SendInfo)) -> Self {
+        let (len, info) = value;
+        SendBufInfo {
+            to: info.to,
+            at: info.at,
+            len,
+        }
+    }
 }
 
 impl ConnectionManager {
@@ -117,7 +140,7 @@ impl ConnectionManager {
             conn,
             recv_buf,
             send_buf,
-            next_send: Some((len, info)),
+            pending_send: Some((len, info).into()),
         })
     }
 
@@ -166,7 +189,7 @@ impl ConnectionManager {
             conn,
             recv_buf,
             send_buf,
-            next_send: None,
+            pending_send: None,
         };
 
         // Push the data from the sock.recv_from() into the QUIC conn.
@@ -199,18 +222,54 @@ impl ConnectionManager {
         };
 
         loop {
-            // Transfer all possible stream data.
+            // Transfer all possible stream data to the QUIC stack.
             stream.process(&mut self.conn)?;
 
-            // Get messages QUIC wants to send to the network into our buf.
-            self.fill_send_buf()?;
+            // Send everything we can without blocking.
+            self.send_until_blocked()?;
 
-            // Handle whichever event occurrs next.
-            let event = self.next().await?;
-            self.handle(event)?;
-
-            // If all data is sent and the idle timeout causes a close.
+            // Check transfer termination condition.
             if stream.finished() && self.conn.is_closed() {
+                return Ok(());
+            }
+
+            // Handle the next async event that occurs.
+            match self.wait_any().await? {
+                Event::Sent(len) => {
+                    // A pending send completed.
+                    let info = self.pending_send.take().unwrap();
+                    self.handle_sent(len, info);
+                    self.send_until_blocked()?
+                }
+                Event::Received((len, from)) => {
+                    // New data was received.
+                    self.handle_received(len, from)?;
+                    self.recv_until_blocked()?;
+                }
+                Event::TimedOut => self.conn.on_timeout(),
+            }
+        }
+    }
+
+    /// Attempts to immediately send as many QUIC packets as possible until a
+    /// blocking condition is met, preserving a leftover unsent message in
+    /// `self.pending_send` for the next attempt.
+    fn send_until_blocked(&mut self) -> anyhow::Result<()> {
+        loop {
+            let mut maybe_info = self.pending_send.take();
+            if maybe_info.is_none() {
+                maybe_info = self.fill_send_buf()?;
+            }
+
+            if let Some(info) = maybe_info {
+                match self.try_send(info)? {
+                    Some(len) => self.handle_sent(len, info),
+                    None => {
+                        self.pending_send = Some(info);
+                        return Ok(());
+                    }
+                }
+            } else {
                 return Ok(());
             }
         }
@@ -224,14 +283,60 @@ impl ConnectionManager {
     /// ask QUIC to add to it, cacheing the corresponding length and
     /// [`quiche::SendInfo`] in [`Self::next_send`] to inform our
     /// [`smol::net::UdpSocket::send_to`] call later.
-    fn fill_send_buf(&mut self) -> anyhow::Result<()> {
-        if self.next_send.is_none() {
-            match self.conn.send(&mut *self.send_buf) {
-                Ok((len, info)) => self.next_send = Some((len, info)),
-                Err(quiche::Error::Done) => {} // Valid, nothing to send for now.
-                Err(e) => return Err(e.into()),
-            }
+    fn fill_send_buf(&mut self) -> anyhow::Result<Option<SendBufInfo>> {
+        match self.conn.send(&mut *self.send_buf) {
+            Ok(info) => Ok(Some(info.into())),
+            Err(quiche::Error::Done) => Ok(None),
+            Err(e) => Err(e.into()),
         }
+    }
+
+    /// Try to send data from our send buf following the given info. `Ok(None)`
+    /// is returned if we were unable to send the message, because either we did
+    /// not reached the send pacing time yet, or the send would block.
+    fn try_send(&self, info: SendBufInfo) -> anyhow::Result<Option<usize>> {
+        if info.at <= Instant::now() {
+            self.sock
+                .send_to(&self.send_buf[..info.len], info.to)
+                .now_or_never()
+                .transpose()
+                .map_err(|e| e.into())
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Called after a send succeeds; asserts that the size we requested to send
+    /// was actually sent, and logs a message at trace level.
+    fn handle_sent(&self, len: usize, info: SendBufInfo) {
+        assert_eq!(len, info.len);
+        log::trace!("Sent {len} bytes to {:?}", info.to);
+    }
+
+    /// Attempts to receive as many QUIC packets as possible until a blocking
+    /// condition is met.
+    fn recv_until_blocked(&mut self) -> anyhow::Result<()> {
+        while let Some((len, from)) = self.try_recv()? {
+            self.handle_received(len, from)?;
+        }
+        Ok(())
+    }
+
+    /// Try to receive the next packet, `Ok(None)` is returned if we were unable
+    /// to send the message because the recv would block.
+    fn try_recv(&mut self) -> anyhow::Result<Option<(usize, SocketAddr)>> {
+        self.sock
+            .recv_from(&mut *self.recv_buf)
+            .now_or_never()
+            .transpose()
+            .map_err(|e| e.into())
+    }
+
+    /// Called after a recv succeeds; drains the recv buf by pushing the
+    /// received data to the QUIC backend, and logs a message at trace level.
+    fn handle_received(&mut self, len: usize, from: SocketAddr) -> anyhow::Result<()> {
+        self.drain_recv_buf(len, from)?;
+        log::trace!("Received {len} bytes from {:?}", from);
         Ok(())
     }
 
@@ -249,6 +354,7 @@ impl ConnectionManager {
             let n = self.conn.recv(&mut self.recv_buf[cursor..len], info)?;
             cursor += n
         }
+
         Ok(())
     }
 
@@ -258,24 +364,11 @@ impl ConnectionManager {
     /// [`Self::send_buf`] to the network, one for receiving from the network
     /// into the [`Self::recv_buf`], and one for next QUIC timeout. Whichever
     /// event occurs first is returned.
-    async fn next(&mut self) -> anyhow::Result<Event> {
-        // Get the send future, using a dummy if we have nothing to send.
-        let send_fut = if let Some((len, info)) = self.next_send {
-            Either::Left(self.sock.send_to(&self.send_buf[..len], info.to))
-        } else {
-            Either::Right(smol::future::pending::<std::io::Result<usize>>())
-        }
-        .fuse();
-
-        // Get the receive future.
-        let recv_fut = self.sock.recv_from(&mut *self.recv_buf).fuse();
-
-        // Get a future for the next time QUIC wants a timeout.
-        let timeout_fut = match self.conn.timeout() {
-            Some(dur) => Timer::after(dur),
-            None => Timer::never(),
-        }
-        .fuse();
+    async fn wait_any(&mut self) -> anyhow::Result<Event> {
+        // Get the futures that can produce new events.
+        let send_fut = send_pending_or_never(&self.sock, &*self.send_buf, self.pending_send).fuse();
+        let recv_fut = recv_next(&self.sock, &mut *self.recv_buf).fuse();
+        let timeout_fut = timeout_or_never(&self.conn).fuse();
 
         // Monitor all branches simultaneously.
         futures::pin_mut!(send_fut, recv_fut, timeout_fut);
@@ -284,27 +377,6 @@ impl ConnectionManager {
             result = recv_fut => Event::Received(result?),
             _ = timeout_fut => Event::TimedOut,
         })
-    }
-
-    /// Processes a single `Event` produced by [`Self::next`].
-    ///
-    /// If a message was sent, we "clear" [`Self::send_buf`], if data was
-    /// received, we pass all of it to the QUIC connection via
-    /// [`Self::drain_recv_buf`], and we notify QUIC if the timeout occurred.
-    fn handle(&mut self, event: Event) -> anyhow::Result<()> {
-        match event {
-            Event::Sent(n) => {
-                let (len, info) = self.next_send.take().unwrap();
-                assert_eq!(n, len);
-                log::trace!("Sent {len} bytes to {:?}", info.to);
-            }
-            Event::Received((len, from)) => {
-                log::trace!("Received {len} bytes from {:?}", from);
-                self.drain_recv_buf(len, from)?;
-            }
-            Event::TimedOut => self.conn.on_timeout(),
-        };
-        Ok(())
     }
 }
 
@@ -321,4 +393,39 @@ fn generate_connection_id() -> ConnectionId<'static> {
     let mut raw_id = [0u8; 16];
     rand::rng().fill(&mut raw_id);
     ConnectionId::from_vec(raw_id.to_vec())
+}
+
+/// Asynchronously send the next message from buf using the pending send buf
+/// info. If we have no pending message, this function does not return.
+async fn send_pending_or_never(
+    sock: &UdpSocket,
+    buf: &[u8],
+    pending: Option<SendBufInfo>,
+) -> anyhow::Result<usize> {
+    if let Some(info) = pending {
+        if info.at > Instant::now() {
+            Timer::at(info.at).await;
+        }
+        sock.send_to(&buf[..info.len], info.to)
+            .await
+            .map_err(|e| e.into())
+    } else {
+        Timer::never().await;
+        unreachable!()
+    }
+}
+
+/// Asynchronously receive the next message into buf.
+async fn recv_next(sock: &UdpSocket, buf: &mut [u8]) -> anyhow::Result<(usize, SocketAddr)> {
+    sock.recv_from(buf).await.map_err(|e| e.into())
+}
+
+/// Asynchronously wait until the next connection timeout. If there is no
+/// connection timeout, this function does not return.
+async fn timeout_or_never(conn: &Connection) {
+    match conn.timeout() {
+        Some(dur) => Timer::after(dur),
+        None => Timer::never(),
+    }
+    .await;
 }
