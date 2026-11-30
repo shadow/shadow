@@ -13,7 +13,7 @@ pub fn run(args: ServerArgs) -> anyhow::Result<()> {
     let local = args.common.bind;
 
     // Set up quic config.
-    let mut config = config::init_quic_config()?;
+    let mut config = config::init_quic_config(&args.common)?;
 
     // The server needs a crypto cert and key.
     setup_crypto(&mut config)?;
