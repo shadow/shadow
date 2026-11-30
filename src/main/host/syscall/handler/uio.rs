@@ -1,4 +1,5 @@
 use linux_api::errno::Errno;
+use linux_api::fs::RwfFlags;
 use shadow_shim_helper_rs::syscall_types::ForeignPtr;
 
 use crate::cshadow as c;
@@ -524,6 +525,13 @@ impl SyscallHandler {
         let mut rng = ctx.objs.host.random_mut();
         let net_ns = ctx.objs.host.network_namespace_borrow();
 
+        // pwritev2()'s RWF_NOSIGNAL suppresses SIGPIPE like send()'s MSG_NOSIGNAL
+        let sigpipe_flags = if RwfFlags::from_bits_retain(flags).contains(RwfFlags::RWF_NOSIGNAL) {
+            libc::MSG_NOSIGNAL
+        } else {
+            0
+        };
+
         // if it's a socket, call sendmsg_helper() instead
         if let File::Socket(socket) = file {
             if offset.is_some() {
@@ -539,11 +547,12 @@ impl SyscallHandler {
             };
 
             // call the socket's sendmsg(), and run any resulting events
-            let bytes_written = CallbackQueue::queue_and_run_with_legacy(|cb_queue| {
+            let result = CallbackQueue::queue_and_run_with_legacy(|cb_queue| {
                 Socket::sendmsg(socket, args, &mut mem, &net_ns, &mut *rng, cb_queue)
-            })?;
+            });
 
-            return Ok(bytes_written);
+            Self::sigpipe_on_epipe(ctx.objs, file, sigpipe_flags, &result);
+            return result;
         }
 
         let file_status = file.borrow().status();
@@ -559,6 +568,8 @@ impl SyscallHandler {
                     cb_queue,
                 )
             });
+
+        Self::sigpipe_on_epipe(ctx.objs, file, sigpipe_flags, &result);
 
         // if the syscall would block and it's a blocking descriptor
         if result == Err(Errno::EWOULDBLOCK.into()) && !file_status.contains(FileStatus::O_NONBLOCK)

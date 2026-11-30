@@ -253,6 +253,8 @@ impl SyscallHandler {
             Socket::sendmsg(socket, args, &mut mem, &net_ns, &mut *rng, cb_queue)
         });
 
+        Self::sigpipe_on_epipe(ctx.objs, file.inner_file(), flags, &result);
+
         // if the syscall will block, keep the file open until the syscall restarts
         if let Some(err) = result.as_mut().err()
             && let Some(cond) = err.blocked_condition()
@@ -323,6 +325,8 @@ impl SyscallHandler {
         let mut result = CallbackQueue::queue_and_run_with_legacy(|cb_queue| {
             Socket::sendmsg(socket, args, &mut mem, &net_ns, &mut *rng, cb_queue)
         });
+
+        Self::sigpipe_on_epipe(ctx.objs, file.inner_file(), flags, &result);
 
         // if the syscall will block, keep the file open until the syscall restarts
         if let Some(err) = result.as_mut().err()
