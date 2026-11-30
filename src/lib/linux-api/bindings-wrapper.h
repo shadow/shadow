@@ -64,6 +64,19 @@
 #define EPOLLONESHOT   0x40000000
 #define EPOLLET        0x80000000
 
+/* Read/write flags from fs.h. These seem to be missed because of an inline
+ * cast to `(__kernel_rwf_t)`, so we add them here manually after cleaning up.
+ */
+#define RWF_HIPRI      0x00000001
+#define RWF_DSYNC      0x00000002
+#define RWF_SYNC       0x00000004
+#define RWF_NOWAIT     0x00000008
+#define RWF_APPEND     0x00000010
+#define RWF_NOAPPEND   0x00000020
+#define RWF_ATOMIC     0x00000040
+#define RWF_DONTCACHE  0x00000080
+#define RWF_NOSIGNAL   0x00000100
+
 // SUID_DUMP_* flags that aren't exposed in kernel headers.
 // https://elixir.bootlin.com/linux/v6.6.9/source/include/linux/sched/coredump.h#L7
 #define SUID_DUMP_DISABLE   0

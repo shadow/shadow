@@ -58,6 +58,7 @@ pub mod epoll;
 pub mod errno;
 pub mod exit;
 pub mod fcntl;
+pub mod fs;
 pub mod futex;
 pub mod inet;
 pub mod ioctls;
