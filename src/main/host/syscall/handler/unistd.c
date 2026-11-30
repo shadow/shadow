@@ -6,8 +6,11 @@
 #include "main/host/syscall/handler/unistd.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <sys/utsname.h>
+#include <unistd.h>
 
 #include "lib/logger/logger.h"
 #include "main/bindings/c/bindings.h"
@@ -21,6 +24,11 @@
 ///////////////////////////////////////////////////////////
 // Helpers
 ///////////////////////////////////////////////////////////
+
+size_t _syscallhandler_maxRwCount(void) {
+    /* Linux defines MAX_RW_COUNT as INT_MAX rounded down to a page boundary. */
+    return INT_MAX & ~((size_t)getpagesize() - 1);
+}
 
 SyscallReturn _syscallhandler_readHelper(SyscallHandler* sys, int fd, UntypedForeignPtr bufPtr,
                                          size_t reqBufSize, off_t offset, bool doPread) {
@@ -52,11 +60,12 @@ SyscallReturn _syscallhandler_readHelper(SyscallHandler* sys, int fd, UntypedFor
     }
     utility_debugAssert(desc);
 
-    /* TODO: Dynamically compute size based on how much data is actually
-     * available in the descriptor. */
-    size_t bufSize = MIN(reqBufSize, SYSCALL_IO_BUFSIZE);
-    char* buf = malloc(bufSize);
-    utility_alwaysAssert(buf != NULL);
+    size_t bufSize = MIN(reqBufSize, _syscallhandler_maxRwCount());
+    /* Allocate at least one byte so that malloc(0) cannot produce a spurious ENOMEM. */
+    char* buf = malloc(MAX(bufSize, 1));
+    if (!buf) {
+        return syscallreturn_makeDoneErrno(ENOMEM);
+    }
 
     ssize_t result = 0;
     switch (dType) {
@@ -140,13 +149,15 @@ SyscallReturn _syscallhandler_writeHelper(SyscallHandler* sys, int fd, UntypedFo
     }
     utility_debugAssert(desc);
 
-    /* TODO: Dynamically compute size based on how much data is actually
-     * available in the descriptor. */
-    size_t bufSize = MIN(reqBufSize, SYSCALL_IO_BUFSIZE);
-    char* buf = malloc(bufSize);
-    utility_alwaysAssert(buf != NULL);
+    size_t bufSize = MIN(reqBufSize, _syscallhandler_maxRwCount());
+    /* Allocate at least one byte so that malloc(0) cannot produce a spurious ENOMEM. */
+    char* buf = malloc(MAX(bufSize, 1));
+    if (!buf) {
+        return syscallreturn_makeDoneErrno(ENOMEM);
+    }
     errorCode = process_readPtr(rustsyscallhandler_getProcess(sys), buf, bufPtr, bufSize);
     if (errorCode < 0) {
+        free(buf);
         return syscallreturn_makeDoneErrno(-errorCode);
     }
 
