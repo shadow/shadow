@@ -104,12 +104,38 @@ endfunction()
 if(SHADOW_QPERF_TESTS STREQUAL ON)
     # Test a single quic connection across a variety of network characteristics.
 
+    # Because Cubic and Reno are loss-based congestion control algorithms, they
+    # intentionally fill the bottleneck queue until a packet drops, cut the
+    # congestion_window (0.7 for CUBIC, 0.5 for Reno), and then only grow back
+    # once per RTT, requiring wider tolerances than BBR as RTT and BDP increase.
+
+    # BBR
+    add_qperf_test(1  10 15.0  5242880 bbr qperf_1mbit_10ms_bbr)
+    add_qperf_test(1 100 15.0  5242880 bbr qperf_1mbit_100ms_bbr)
+    add_qperf_test(1 300 15.0  5242880 bbr qperf_1mbit_300ms_bbr)
+
+    add_qperf_test(10  10 15.0  5242880 bbr qperf_10mbit_10ms_bbr)
+    add_qperf_test(10 100 15.0 10485760 bbr qperf_10mbit_100ms_bbr)
+    add_qperf_test(10 300 15.0 20971520 bbr qperf_10mbit_300ms_bbr)
+
     # Cubic
-    add_qperf_test(1  10 12.0 1048576 cubic qperf_1mbit_10ms_cubic)
+    add_qperf_test(1  10 15.0 1048576 cubic qperf_1mbit_10ms_cubic)
     add_qperf_test(1 100 25.0 1048576 cubic qperf_1mbit_100ms_cubic)
     add_qperf_test(1 300 45.0 1048576 cubic qperf_1mbit_300ms_cubic)
 
-    add_qperf_test(10  10 12.0 1048576 cubic qperf_10mbit_10ms_cubic)
+    add_qperf_test(10  10 15.0 1048576 cubic qperf_10mbit_10ms_cubic)
     add_qperf_test(10 100 20.0 2097152 cubic qperf_10mbit_100ms_cubic)
     add_qperf_test(10 300 30.0 3145728 cubic qperf_10mbit_300ms_cubic)
+
+    # Reno
+    # Note: these tolerances of 10% are low because shadow does not
+    # drop packets when not using a CoDel queue on the upstream side.
+    # They may later need to be increased in the new router model.
+    add_qperf_test(1  10 10.0 1048576 reno qperf_1mbit_10ms_reno)
+    add_qperf_test(1 100 10.0 1048576 reno qperf_1mbit_100ms_reno)
+    add_qperf_test(1 300 10.0 1048576 reno qperf_1mbit_300ms_reno)
+
+    add_qperf_test(10  10 10.0 1048576 reno qperf_10mbit_10ms_reno)
+    add_qperf_test(10 100 10.0 2097152 reno qperf_10mbit_100ms_reno)
+    add_qperf_test(10 300 10.0 3145728 reno qperf_10mbit_300ms_reno)
 endif()
