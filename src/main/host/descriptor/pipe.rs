@@ -182,6 +182,11 @@ impl Pipe {
             return Err(linux_api::errno::Errno::EBADF.into());
         }
 
+        // linux returns 0 for a zero-byte write, even if there are no readers
+        if iovs.iter().all(|iov| iov.len == 0) {
+            return Ok(0);
+        }
+
         let mut buffer = self.buffer.as_ref().unwrap().borrow_mut();
 
         if buffer.num_readers() == 0 {
