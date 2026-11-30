@@ -336,15 +336,7 @@ impl SyscallHandler {
             }
         };
 
-        let iov_count = iov_count.try_into().or(Err(Errno::EINVAL))?;
-
-        let iovs = {
-            let mem = ctx.objs.process.memory_borrow_mut();
-            io::read_iovecs(&mem, iov_ptr, iov_count)?
-        };
-        assert_eq!(iovs.len(), iov_count);
-
-        let mut result = Self::writev_helper(ctx, file.inner_file(), &iovs, None, 0);
+        let mut result = Self::writev_helper(ctx, file.inner_file(), iov_ptr, iov_count, None, 0);
 
         // if the syscall will block, keep the file open until the syscall restarts
         if let Some(err) = result.as_mut().err()
@@ -409,15 +401,8 @@ impl SyscallHandler {
             return Err(Errno::EINVAL.into());
         }
 
-        let iov_count = iov_count.try_into().or(Err(Errno::EINVAL))?;
-
-        let iovs = {
-            let mem = ctx.objs.process.memory_borrow_mut();
-            io::read_iovecs(&mem, iov_ptr, iov_count)?
-        };
-        assert_eq!(iovs.len(), iov_count);
-
-        let mut result = Self::writev_helper(ctx, file.inner_file(), &iovs, Some(offset), 0);
+        let mut result =
+            Self::writev_helper(ctx, file.inner_file(), iov_ptr, iov_count, Some(offset), 0);
 
         // if the syscall will block, keep the file open until the syscall restarts
         if let Some(err) = result.as_mut().err()
@@ -490,15 +475,8 @@ impl SyscallHandler {
             return Err(Errno::EINVAL.into());
         }
 
-        let iov_count = iov_count.try_into().or(Err(Errno::EINVAL))?;
-
-        let iovs = {
-            let mem = ctx.objs.process.memory_borrow_mut();
-            io::read_iovecs(&mem, iov_ptr, iov_count)?
-        };
-        assert_eq!(iovs.len(), iov_count);
-
-        let mut result = Self::writev_helper(ctx, file.inner_file(), &iovs, offset, flags);
+        let mut result =
+            Self::writev_helper(ctx, file.inner_file(), iov_ptr, iov_count, offset, flags);
 
         // if the syscall will block, keep the file open until the syscall restarts
         if let Some(err) = result.as_mut().err()
@@ -511,7 +489,31 @@ impl SyscallHandler {
         Ok(bytes_written)
     }
 
-    pub fn writev_helper(
+    fn writev_helper(
+        ctx: &mut SyscallContext,
+        file: &File,
+        iov_ptr: ForeignPtr<libc::iovec>,
+        iov_count: std::ffi::c_int,
+        offset: Option<libc::off_t>,
+        flags: std::ffi::c_int,
+    ) -> Result<libc::ssize_t, SyscallError> {
+        let iov_count = iov_count.try_into().or(Err(Errno::EINVAL))?;
+        let iovs = io::read_iovecs(&ctx.objs.process.memory_borrow(), iov_ptr, iov_count)?;
+
+        // linux returns 0 for an empty writev() before it reaches the socket, but an empty write()
+        // on a socket still calls sendmsg() and can fail with EPIPE, so we can't leave this to the
+        // socket
+        if matches!(file, File::Socket(_))
+            && offset.is_none()
+            && iovs.iter().all(|iov| iov.len == 0)
+        {
+            return Ok(0);
+        }
+
+        Self::write_iovecs(ctx, file, &iovs, offset, flags)
+    }
+
+    pub(super) fn write_iovecs(
         ctx: &mut SyscallContext,
         file: &File,
         iovs: &[IoVec],
