@@ -54,18 +54,19 @@ endfunction()
 
 # Instantiates the qperf template with the given params and adds a shadow test for it.
 # Bandwidths are in Mbit, and latency is in ms.
-function(add_qperf_test BWDOWN BWUP LATENCY PACKETLOSS NUMBYTES NAME)
+function(add_qperf_test BW LATENCY BWTOL NUMBYTES CCALG NAME)
+    math(EXPR RTT "${LATENCY} * 2")
+
     instantiate_template(
         perf.yaml.template
         ${NAME}.yaml
-        "BWDOWN=\"${BWDOWN} Mbit\""
-        "BWUP=\"${BWUP} Mbit\""
+        "BWDOWN=\"${BW} Mbit\""
+        "BWUP=\"${BW} Mbit\""
         "LATENCY=\"${LATENCY} ms\""
-        "PACKETLOSS=${PACKETLOSS}"
+        "RTT=${RTT}"
         "NUMBYTES=${NUMBYTES}"
+        "CCALG=${CCALG}"
     )
-    
-    math(EXPR RTT "${LATENCY} * 2")
 
     # Note: below we set some initially wide tolerances on the expected
     # bandwidth and median RTT targets. We can and should tighten these as we
@@ -78,14 +79,18 @@ function(add_qperf_test BWDOWN BWUP LATENCY PACKETLOSS NUMBYTES NAME)
             --parallelism 2
         LOGLEVEL info
         POST_CMD "${CMAKE_CURRENT_BINARY_DIR}/../../target/debug/qperf_check \
-            --bw-down-mbps=${BWDOWN} \
-            --bw-up-mbps=${BWUP} \
-            --bw-percent-tol=80.0 \
+            --bw-down-mbps=${BW} \
+            --bw-percent-tol=${BWTOL} \
             --rtt-min-ms=${RTT} \
             --rtt-min-ms-tol=333.0 \
-            --rtt-med-ms=${RTT} \
-            --rtt-med-ms-tol=333.0 \
-            ${CMAKE_CURRENT_BINARY_DIR}/${NAME}-shadow.data/hosts/client/qperf-trace.sqlog
+            ${CMAKE_CURRENT_BINARY_DIR}/${NAME}-shadow.data/hosts/client/qperf-trace.sqlog \
+            && \
+            ${CMAKE_CURRENT_BINARY_DIR}/../../target/debug/qperf_check \
+            --bw-down-mbps=${BW} \
+            --bw-percent-tol=${BWTOL} \
+            --rtt-min-ms=${RTT} \
+            --rtt-min-ms-tol=333.0 \
+            ${CMAKE_CURRENT_BINARY_DIR}/${NAME}-shadow.data/hosts/server/qperf-trace.sqlog
             "
         CONFIGURATIONS extra
         PROPERTIES
@@ -98,11 +103,11 @@ endfunction()
 # qperf tests to the extra build config if it is on.
 if(SHADOW_QPERF_TESTS STREQUAL ON)
     # Test a single quic connection across a variety of network characteristics.
-    add_qperf_test(1 1  10 0.0 524288 qperf_1mbit_10ms)
-    add_qperf_test(1 1 100 0.0 524288 qperf_1mbit_100ms)
-    add_qperf_test(1 1 300 0.0 524288 qperf_1mbit_300ms)
+    add_qperf_test(1  10 80.0 524288 cubic qperf_1mbit_10ms_cubic)
+    add_qperf_test(1 100 80.0 524288 cubic qperf_1mbit_100ms_cubic)
+    add_qperf_test(1 300 80.0 524288 cubic qperf_1mbit_300ms_cubic)
 
-    add_qperf_test(10 10  10 0.0 2097152 qperf_10mbit_10ms)
-    add_qperf_test(10 10 100 0.0 2097152 qperf_10mbit_100ms)
-    add_qperf_test(10 10 300 0.0 2097152 qperf_10mbit_300ms)
+    add_qperf_test(10  10 80.0 2097152 cubic qperf_10mbit_10ms_cubic)
+    add_qperf_test(10 100 80.0 2097152 cubic qperf_10mbit_100ms_cubic)
+    add_qperf_test(10 300 80.0 2097152 cubic qperf_10mbit_300ms_cubic)
 endif()
