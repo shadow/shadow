@@ -486,6 +486,13 @@ pub struct ExperimentalOptions {
     #[clap(help = EXP_HELP.get("report_errors_to_stderr").unwrap().as_str())]
     pub report_errors_to_stderr: Option<bool>,
 
+    /// Use a rate limited CoDel queue in the upstream direction in addition to
+    /// the downstream direction.
+    #[clap(hide_short_help = true)]
+    #[clap(long, value_name = "bool")]
+    #[clap(help = EXP_HELP.get("use_new_router").unwrap().as_str())]
+    pub use_new_router: Option<bool>,
+
     /// Use the rust TCP implementation
     #[clap(hide_short_help = true)]
     #[clap(long, value_name = "bool")]
@@ -561,6 +568,7 @@ impl Default for ExperimentalOptions {
             strace_logging_mode: Some(StraceLoggingMode::Off),
             scheduler: Some(Scheduler::ThreadPerCore),
             report_errors_to_stderr: Some(true),
+            use_new_router: Some(false),
             use_new_tcp: Some(false),
             native_preemption_enabled: Some(false),
             native_preemption_native_interval: Some(units::Time::new(
