@@ -31,6 +31,10 @@ MINOR changes (backwards-compatible):
   interfaces and through the simulated network. The new design supports setting
   separate rate limits for network interface devices, and introduces a global
   CoDel queue on the upstream side (in addition to the downstream side).
+* Add new option `experimental.use_new_router` for configuring Shadow to use a
+  codel queue in both the upstream and the downstream directions while modeling
+  network bandwidth rate limits for each host. If not set, the default mimics
+  the prior behavior, which only applied codel to downstream packets.
   
 
 PATCH changes (bugfixes):
