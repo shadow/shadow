@@ -368,51 +368,40 @@ fn test_netlink_multi_write() -> anyhow::Result<()> {
     })
 }
 
-/// Size of each write in the send-buffer tests. It is larger than 65535 bytes, and none of the send
-/// buffer sizes Shadow uses (100,000, 131,072 and 4 MiB) is a multiple of it, so a buffer that
-/// fills shows as a short write rather than an exact fill.
-const BIG_WRITE: usize = 300_000;
-
-/// Upper bound on the bytes written while filling a send buffer, so that a test cannot loop
-/// forever.
-const FILL_LIMIT: usize = 64 * 1024 * 1024;
-
-/// Writes `BIG_WRITE`-byte chunks until a write is short or would block.
-fn write_until_short(fd: libc::c_int) -> anyhow::Result<()> {
-    let buf = vec![0u8; BIG_WRITE];
-    let mut total = 0;
-    while total < FILL_LIMIT {
+/// Writes `write_size`-byte chunks until a write is short or the buffer is full (`EAGAIN`).
+fn write_until_short_or_full(fd: libc::c_int, write_size: usize) -> anyhow::Result<()> {
+    let buf = vec![0u8; write_size];
+    loop {
         match unistd::write(fd, &buf) {
             Ok(n) if n < buf.len() => return Ok(()),
-            Ok(n) => total += n,
-            Err(nix::errno::Errno::EAGAIN) => return Ok(()),
+            Ok(_) => {}
+            Err(nix::errno::Errno::EAGAIN) => {
+                eprintln!("Warn: Attempted a short write, but got EAGAIN instead");
+                return Ok(());
+            }
             Err(e) => return Err(e.into()),
         }
     }
-    anyhow::bail!("wrote {total} bytes without filling the send buffer")
 }
 
 /// Fills the send buffer and the peer's receive buffer, so that no room appears until the peer
-/// reads: writes until a write after a pause would block.
-fn write_until_full(fd: libc::c_int) -> anyhow::Result<()> {
-    write_until_short(fd)?;
-    let buf = vec![0u8; BIG_WRITE];
-    let mut total = 0;
-    while total < FILL_LIMIT {
+/// reads. Writes until a write after a pause would block.
+fn write_until_full(fd: libc::c_int, write_size: usize) -> anyhow::Result<()> {
+    write_until_short_or_full(fd, write_size)?;
+    let buf = vec![0u8; write_size];
+    loop {
         // let the data in flight arrive and be acknowledged
         std::thread::sleep(SHORT_DUR);
         match unistd::write(fd, &buf) {
-            Ok(n) => total += n,
+            Ok(_) => {}
             Err(nix::errno::Errno::EAGAIN) => return Ok(()),
             Err(e) => return Err(e.into()),
         }
     }
-    anyhow::bail!("wrote {total} more bytes without filling the buffers")
 }
 
-/// Reads everything that has arrived, after giving the data in flight time to arrive.
+/// Reads everything that has arrived.
 fn read_available(fd: libc::c_int) -> anyhow::Result<()> {
-    std::thread::sleep(SHORT_DUR);
     let mut buf = vec![0u8; 1024 * 1024];
     loop {
         match unistd::read(fd, &mut buf) {
@@ -425,8 +414,12 @@ fn read_available(fd: libc::c_int) -> anyhow::Result<()> {
 }
 
 /// Registers `writefd` for edge-triggered `EPOLLOUT` and collects the initial edge.
+///
+/// Expects `epollfd` to have no other ready events (and to get none for the duration of this
+/// function), otherwise the `epoll_wait()` below may break.
 fn register_writable(epollfd: libc::c_int, writefd: libc::c_int) -> anyhow::Result<()> {
-    let mut event = epoll::EpollEvent::new(EpollFlags::EPOLLET | EpollFlags::EPOLLOUT, 0);
+    let mut event =
+        epoll::EpollEvent::new(EpollFlags::EPOLLET | EpollFlags::EPOLLOUT, writefd as u64);
     epoll::epoll_ctl(
         epollfd,
         epoll::EpollOp::EpollCtlAdd,
@@ -436,12 +429,15 @@ fn register_writable(epollfd: libc::c_int, writefd: libc::c_int) -> anyhow::Resu
 
     let mut events = [epoll::EpollEvent::empty()];
     ensure_ord!(epoll::epoll_wait(epollfd, &mut events, 0), ==, Ok(1));
+    ensure_ord!(events[0].data(), ==, writefd as u64);
     Ok(())
 }
 
-/// Waits up to `LONG_DUR` for an `EPOLLOUT` event.
+/// Waits up to `LONG_DUR` for an `EPOLLOUT` event. Assumes `epollfd` is only waiting on a single
+/// file.
 fn ensure_writable_edge(epollfd: libc::c_int) -> anyhow::Result<()> {
-    let mut events = [epoll::EpollEvent::empty()];
+    // room for a second event, so that an unexpected one fails the check below
+    let mut events = [epoll::EpollEvent::empty(); 2];
     let start = std::time::Instant::now();
     let res = epoll::epoll_wait(
         epollfd,
@@ -450,7 +446,7 @@ fn ensure_writable_edge(epollfd: libc::c_int) -> anyhow::Result<()> {
     );
     ensure_ord!(res, ==, Ok(1));
     ensure_ord!(start.elapsed(), <, LONG_DUR);
-    ensure_ord!(events[0].events() & EpollFlags::EPOLLOUT, ==, EpollFlags::EPOLLOUT);
+    anyhow::ensure!(events[0].events().contains(EpollFlags::EPOLLOUT));
     Ok(())
 }
 
@@ -462,7 +458,11 @@ fn test_short_write(readfd: libc::c_int, writefd: libc::c_int) -> anyhow::Result
 
     test_utils::run_and_close_fds(&[epollfd, readfd, writefd], || {
         register_writable(epollfd, writefd)?;
-        write_until_short(writefd)?;
+        // causing a short write cannot be guaranteed, so make a best-effort attempt with a large
+        // prime write size to make an exact fill unlikely
+        write_until_short_or_full(writefd, 5_000_011)?;
+        // let the data in flight arrive
+        std::thread::sleep(SHORT_DUR);
         read_available(readfd)?;
         ensure_writable_edge(epollfd)
     })
@@ -474,11 +474,13 @@ fn test_full_write(readfd: libc::c_int, writefd: libc::c_int) -> anyhow::Result<
 
     test_utils::run_and_close_fds(&[epollfd, readfd, writefd], || {
         register_writable(epollfd, writefd)?;
-        write_until_full(writefd)?;
+        write_until_full(writefd, 5_000_011)?;
 
         let mut events = [epoll::EpollEvent::empty()];
         ensure_ord!(epoll::epoll_wait(epollfd, &mut events, 0), ==, Ok(0));
 
+        // let the data in flight arrive
+        std::thread::sleep(SHORT_DUR);
         read_available(readfd)?;
         ensure_writable_edge(epollfd)
     })
