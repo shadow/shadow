@@ -368,6 +368,124 @@ fn test_netlink_multi_write() -> anyhow::Result<()> {
     })
 }
 
+/// Writes `write_size`-byte chunks until a write is short or the buffer is full (`EAGAIN`).
+fn write_until_short_or_full(fd: libc::c_int, write_size: usize) -> anyhow::Result<()> {
+    let buf = vec![0u8; write_size];
+    loop {
+        match unistd::write(fd, &buf) {
+            Ok(n) if n < buf.len() => return Ok(()),
+            Ok(_) => {}
+            Err(nix::errno::Errno::EAGAIN) => {
+                eprintln!("Warn: Attempted a short write, but got EAGAIN instead");
+                return Ok(());
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// Fills the send buffer and the peer's receive buffer, so that no room appears until the peer
+/// reads. Writes until a write after a pause would block.
+fn write_until_full(fd: libc::c_int, write_size: usize) -> anyhow::Result<()> {
+    write_until_short_or_full(fd, write_size)?;
+    let buf = vec![0u8; write_size];
+    loop {
+        // let the data in flight arrive and be acknowledged
+        std::thread::sleep(SHORT_DUR);
+        match unistd::write(fd, &buf) {
+            Ok(_) => {}
+            Err(nix::errno::Errno::EAGAIN) => return Ok(()),
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// Reads everything that has arrived.
+fn read_available(fd: libc::c_int) -> anyhow::Result<()> {
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        match unistd::read(fd, &mut buf) {
+            Ok(0) => anyhow::bail!("unexpected EOF"),
+            Ok(_) => {}
+            Err(nix::errno::Errno::EAGAIN) => return Ok(()),
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// Registers `writefd` for edge-triggered `EPOLLOUT` and collects the initial edge.
+///
+/// Expects `epollfd` to have no other ready events (and to get none for the duration of this
+/// function), otherwise the `epoll_wait()` below may break.
+fn register_writable(epollfd: libc::c_int, writefd: libc::c_int) -> anyhow::Result<()> {
+    let mut event =
+        epoll::EpollEvent::new(EpollFlags::EPOLLET | EpollFlags::EPOLLOUT, writefd as u64);
+    epoll::epoll_ctl(
+        epollfd,
+        epoll::EpollOp::EpollCtlAdd,
+        writefd,
+        Some(&mut event),
+    )?;
+
+    let mut events = [epoll::EpollEvent::empty()];
+    ensure_ord!(epoll::epoll_wait(epollfd, &mut events, 0), ==, Ok(1));
+    ensure_ord!(events[0].data(), ==, writefd as u64);
+    Ok(())
+}
+
+/// Waits up to `LONG_DUR` for an `EPOLLOUT` event. Assumes `epollfd` is only waiting on a single
+/// file.
+fn ensure_writable_edge(epollfd: libc::c_int) -> anyhow::Result<()> {
+    // room for a second event, so that an unexpected one fails the check below
+    let mut events = [epoll::EpollEvent::empty(); 2];
+    let start = std::time::Instant::now();
+    let res = epoll::epoll_wait(
+        epollfd,
+        &mut events,
+        LONG_DUR.as_millis().try_into().unwrap(),
+    );
+    ensure_ord!(res, ==, Ok(1));
+    ensure_ord!(start.elapsed(), <, LONG_DUR);
+    anyhow::ensure!(events[0].events().contains(EpollFlags::EPOLLOUT));
+    Ok(())
+}
+
+/// A writer that stops at a short write must get an `EPOLLOUT` edge once there is room again. On
+/// Linux a short write to a stream socket means its send buffer is full, and applications such as
+/// tokio rely on that: after a short write they wait for the edge before writing again.
+fn test_short_write(readfd: libc::c_int, writefd: libc::c_int) -> anyhow::Result<()> {
+    let epollfd = epoll::epoll_create()?;
+
+    test_utils::run_and_close_fds(&[epollfd, readfd, writefd], || {
+        register_writable(epollfd, writefd)?;
+        // causing a short write cannot be guaranteed, so make a best-effort attempt with a large
+        // prime write size to make an exact fill unlikely
+        write_until_short_or_full(writefd, 5_000_011)?;
+        // let the data in flight arrive
+        std::thread::sleep(SHORT_DUR);
+        read_available(readfd)?;
+        ensure_writable_edge(epollfd)
+    })
+}
+
+/// A full send buffer must not report `EPOLLOUT` until the peer reads, and must report it after.
+fn test_full_write(readfd: libc::c_int, writefd: libc::c_int) -> anyhow::Result<()> {
+    let epollfd = epoll::epoll_create()?;
+
+    test_utils::run_and_close_fds(&[epollfd, readfd, writefd], || {
+        register_writable(epollfd, writefd)?;
+        write_until_full(writefd, 5_000_011)?;
+
+        let mut events = [epoll::EpollEvent::empty()];
+        ensure_ord!(epoll::epoll_wait(epollfd, &mut events, 0), ==, Ok(0));
+
+        // let the data in flight arrive
+        std::thread::sleep(SHORT_DUR);
+        read_available(readfd)?;
+        ensure_writable_edge(epollfd)
+    })
+}
+
 fn socket_init(
     init_method: SocketInitMethod,
     sock_type: libc::c_int,
@@ -537,6 +655,29 @@ fn main() -> anyhow::Result<()> {
         test_netlink_multi_write,
         all_envs.clone(),
     ));
+    // add the send-buffer tests only for tcp, since other socket types and pipes limit the size
+    // of a single write in their own ways
+    for swapped in [false, true] {
+        let extend_test = |test: fn(libc::c_int, libc::c_int) -> anyhow::Result<()>| {
+            move || {
+                let (fd1, fd2) = tcp_fds_init_helper();
+                let (readfd, writefd) = if swapped { (fd2, fd1) } else { (fd1, fd2) };
+                test(readfd, writefd)
+            }
+        };
+        tests.extend(vec![
+            ShadowTest::new(
+                &format!("short-write <fds=\"tcp\",swapped={swapped:?}>"),
+                extend_test(test_short_write),
+                all_envs.clone(),
+            ),
+            ShadowTest::new(
+                &format!("full-write <fds=\"tcp\",swapped={swapped:?}>"),
+                extend_test(test_full_write),
+                all_envs.clone(),
+            ),
+        ]);
+    }
 
     if filter_shadow_passing {
         tests.retain(|x| x.passing(TestEnvironment::Shadow));
