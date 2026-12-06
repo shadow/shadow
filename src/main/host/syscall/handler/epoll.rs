@@ -411,11 +411,9 @@ impl SyscallHandler {
         log::trace!("No events are ready on epoll {epfd} and we need to block");
 
         // Block on epoll state; an epoll descriptor is readable when it has events.
-        let mut rv = SyscallError::new_blocked_on_file(
-            File::Epoll(Arc::clone(epoll)),
-            FileState::READABLE,
-            /* restartable= */ false,
-        );
+        let file = File::Epoll(Arc::clone(epoll));
+        let restartable = file.borrow().supports_sa_restart();
+        let mut rv = SyscallError::new_blocked_on_file(file, FileState::READABLE, restartable);
 
         // Set timeout, if provided.
         if abs_timeout_opt.is_some() {

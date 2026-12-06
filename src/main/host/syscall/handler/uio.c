@@ -17,7 +17,6 @@
 #include "main/host/process.h"
 #include "main/host/syscall/handler/unistd.h"
 #include "main/host/syscall/protected.h"
-#include "main/host/syscall/syscall_condition.h"
 
 ///////////////////////////////////////////////////////////
 // Helpers
@@ -150,8 +149,10 @@ static SyscallReturn _syscallhandler_readvHelper(SyscallHandler* sys, int fd,
                     }
                     case SYSCALL_RETURN_BLOCK: {
                         // assume that there was no timer, and that we're blocked on this socket
-                        SyscallReturnBlocked* blocked = syscallreturn_blocked(&scr);
-                        syscallcondition_unref(blocked->cond);
+                        // Drop any state stored in the scr instance made by the
+                        // read helper, because we're going to make our own new
+                        // return value instance below.
+                        syscallreturn_blockedDrop(&scr);
                         result = -EWOULDBLOCK;
                         break;
                     }
@@ -191,12 +192,9 @@ static SyscallReturn _syscallhandler_readvHelper(SyscallHandler* sys, int fd,
                   iovlen, fd, offset);
         }
 
-        /* We need to block until the descriptor is ready to write. */
-        Trigger trigger =
-            (Trigger){.type = TRIGGER_DESCRIPTOR, .object = desc, .state = FileState_READABLE};
-
-        return syscallreturn_makeBlocked(
-            syscallcondition_new(trigger), legacyfile_supportsSaRestart(desc));
+        /* We need to block until the descriptor is ready to read. */
+        return syscallreturn_makeBlockedOnLegacyFile(
+            desc, FileState_READABLE, legacyfile_supportsSaRestart(desc));
     }
 
     return syscallreturn_makeDoneI64(result);
@@ -274,8 +272,10 @@ static SyscallReturn _syscallhandler_writevHelper(SyscallHandler* sys, int fd,
                     }
                     case SYSCALL_RETURN_BLOCK: {
                         // assume that there was no timer, and that we're blocked on this socket
-                        SyscallReturnBlocked* blocked = syscallreturn_blocked(&scr);
-                        syscallcondition_unref(blocked->cond);
+                        // Drop any state stored in the scr instance made by the
+                        // write helper, because we're going to make our own new
+                        // return value instance below.
+                        syscallreturn_blockedDrop(&scr);
                         result = -EWOULDBLOCK;
                         break;
                     }
@@ -316,11 +316,8 @@ static SyscallReturn _syscallhandler_writevHelper(SyscallHandler* sys, int fd,
         }
 
         /* We need to block until the descriptor is ready to write. */
-        Trigger trigger =
-            (Trigger){.type = TRIGGER_DESCRIPTOR, .object = desc, .state = FileState_WRITABLE};
-
-        return syscallreturn_makeBlocked(
-            syscallcondition_new(trigger), legacyfile_supportsSaRestart(desc));
+        return syscallreturn_makeBlockedOnLegacyFile(
+            desc, FileState_WRITABLE, legacyfile_supportsSaRestart(desc));
     }
 
     return syscallreturn_makeDoneI64(result);

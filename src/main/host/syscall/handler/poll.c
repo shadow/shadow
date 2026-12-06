@@ -148,18 +148,21 @@ SyscallReturn _syscallhandler_pollHelper(SyscallHandler* sys, struct pollfd* fds
             _syscallhandler_registerPollFDs(sys, fds, nfds);
 
             // Block on epoll, which is readable when any fds have events
-            Trigger trigger = (Trigger){.type = TRIGGER_DESCRIPTOR,
-                                        .object = (LegacyFile*)rustsyscallhandler_getEpoll(sys),
-                                        .state = FileState_READABLE};
-            SysCallCondition* cond = syscallcondition_new(trigger);
-            if (timeout && (timeout->tv_sec > 0 || timeout->tv_nsec > 0)) {
-                syscallcondition_setTimeout(cond, worker_getCurrentEmulatedTime() +
-                                                      timeout->tv_sec * SIMTIME_ONE_SECOND +
-                                                      timeout->tv_nsec * SIMTIME_ONE_NANOSECOND);
-            }
+            LegacyFile* legacy_file = (LegacyFile*)rustsyscallhandler_getEpoll(sys);
+            FileState state = FileState_READABLE;
+            bool restartable = legacyfile_supportsSaRestart(legacy_file);
 
             // We either use our timer as a timeout, or no timeout
-            return syscallreturn_makeBlocked(cond, false);
+            if (timeout && (timeout->tv_sec > 0 || timeout->tv_nsec > 0)) {
+                CEmulatedTime t = worker_getCurrentEmulatedTime() +
+                                                      timeout->tv_sec * SIMTIME_ONE_SECOND +
+                                                      timeout->tv_nsec * SIMTIME_ONE_NANOSECOND;
+                
+                return syscallreturn_makeBlockedOnLegacyFileWithTimeout(
+                    legacy_file, state, restartable, t);
+            } else {
+                return syscallreturn_makeBlockedOnLegacyFile(legacy_file, state, restartable);
+            }
         }
     }
 

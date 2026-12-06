@@ -44,6 +44,16 @@ impl Trigger {
         })
     }
 
+    pub fn from_legacy_file(file: *mut c::LegacyFile, state: FileState) -> Self {
+        Self(c::Trigger {
+            type_: c::_TriggerType_TRIGGER_DESCRIPTOR,
+            object: c::TriggerObject {
+                as_legacy_file: file,
+            },
+            state,
+        })
+    }
+
     pub fn from_futex(futex: FutexRef) -> Self {
         let futex = futex.into_c_ptr();
 

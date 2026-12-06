@@ -352,11 +352,33 @@ mod export {
     }
 
     #[unsafe(no_mangle)]
-    pub unsafe extern "C-unwind" fn syscallreturn_makeBlocked(
-        cond: *mut c::SysCallCondition,
+    pub unsafe extern "C-unwind" fn syscallreturn_makeBlockedOnLegacyFile(
+        file: *mut c::LegacyFile,
+        state: FileState,
         restartable: bool,
     ) -> SyscallReturn {
-        SyscallReturn::Block(SyscallReturnBlocked { cond, restartable })
+        let condition = SyscallCondition::new(Trigger::from_legacy_file(file, state));
+        SyscallReturn::Block(SyscallReturnBlocked {
+            cond: condition.into_inner(),
+            restartable,
+        })
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C-unwind" fn syscallreturn_makeBlockedOnLegacyFileWithTimeout(
+        file: *mut c::LegacyFile,
+        state: FileState,
+        restartable: bool,
+        timeout: c::CEmulatedTime,
+    ) -> SyscallReturn {
+        let mut condition = SyscallCondition::new(Trigger::from_legacy_file(file, state));
+        let timeout = EmulatedTime::from_c_emutime(timeout).unwrap();
+        condition.set_timeout(Some(timeout));
+
+        SyscallReturn::Block(SyscallReturnBlocked {
+            cond: condition.into_inner(),
+            restartable,
+        })
     }
 
     #[unsafe(no_mangle)]
@@ -365,14 +387,14 @@ mod export {
     }
 
     #[unsafe(no_mangle)]
-    pub unsafe extern "C-unwind" fn syscallreturn_blocked(
-        scr: *mut SyscallReturn,
-    ) -> *mut SyscallReturnBlocked {
+    pub unsafe extern "C-unwind" fn syscallreturn_blockedDrop(scr: *mut SyscallReturn) {
         let scr = unsafe { scr.as_mut().unwrap() };
         let SyscallReturn::Block(b) = scr else {
             panic!("Unexpected scr {scr:?}");
         };
-        b
+        if let Some(c) = unsafe { b.cond.as_mut() } {
+            unsafe { c::syscallcondition_unref(c) };
+        }
     }
 
     #[unsafe(no_mangle)]
