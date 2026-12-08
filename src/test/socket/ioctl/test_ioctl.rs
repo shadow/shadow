@@ -129,6 +129,11 @@ fn test_tty(domain: libc::c_int, sock_type: libc::c_int) -> Result<(), String> {
         test_tty_request(libc::TCSETAF)?;
         test_tty_request(libc::TIOCGWINSZ)?;
         test_tty_request(libc::TIOCSWINSZ)?;
+        // glibc 2.42+ uses these in tcgetattr() and tcsetattr()
+        test_tty_request(libc::TCGETS2)?;
+        test_tty_request(libc::TCSETS2)?;
+        test_tty_request(libc::TCSETSW2)?;
+        test_tty_request(libc::TCSETSF2)?;
 
         // in glibc, isatty() calls tcgetattr() which makes the ioctl call
         let rv = unsafe { libc::isatty(fd) };

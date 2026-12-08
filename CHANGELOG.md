@@ -41,6 +41,8 @@ for shadow's `LD_PRELOAD`d shim to function. (#3682 fixing #3681)
 * Fixed a bug where if `hosts.<hostname>.bandwidth_down` was configured for a host,
   it would also overwrite the host's `bandwidth_up`. (#3699)
 * Fixed a bug that sometimes prevented TCP connections from shutting down properly. (#3814)
+* Fixed `isatty()` and other `termios` functions setting `errno` to `EINVAL` instead of `ENOTTY`
+  with glibc 2.42 and newer, which use the `TCGETS2` family of ioctls. (fixing #3841)
 
 Full changelog since v3.3.0:
 

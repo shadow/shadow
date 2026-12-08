@@ -1091,7 +1091,14 @@ static void _test_dup() {
     assert_nonneg_errno(close(fd2));
 }
 
-static void _ioctl_check_enotty(int fd, int request) {
+// The kernel defines TCGETS2 etc. using `sizeof(struct termios2)`, but that struct comes from
+// <asm/termbits.h>, which conflicts with <termios.h>. `struct termios2` is 44 bytes on x86-64.
+#define TEST_TCGETS2 _IOR('T', 0x2A, char[44])
+#define TEST_TCSETS2 _IOW('T', 0x2B, char[44])
+#define TEST_TCSETSW2 _IOW('T', 0x2C, char[44])
+#define TEST_TCSETSF2 _IOW('T', 0x2D, char[44])
+
+static void _ioctl_check_enotty(int fd, unsigned long request) {
     struct termios term = {0};
     int rv = ioctl(fd, request, &term);
     g_assert_cmpint(rv, ==, -1);
@@ -1115,6 +1122,11 @@ static void _test_ioctl_tty() {
     _ioctl_check_enotty(fd, TCSETAF);
     _ioctl_check_enotty(fd, TIOCGWINSZ);
     _ioctl_check_enotty(fd, TIOCSWINSZ);
+    // glibc 2.42+ uses these in tcgetattr() and tcsetattr()
+    _ioctl_check_enotty(fd, TEST_TCGETS2);
+    _ioctl_check_enotty(fd, TEST_TCSETS2);
+    _ioctl_check_enotty(fd, TEST_TCSETSW2);
+    _ioctl_check_enotty(fd, TEST_TCSETSF2);
 
     // in glibc, isatty() calls tcgetattr() which makes the ioctl call
     int rv = isatty(fd);
