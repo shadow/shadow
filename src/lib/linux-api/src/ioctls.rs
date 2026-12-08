@@ -51,6 +51,12 @@ pub enum IoctlRequest {
     TIOCSBRK = bindings::LINUX_TIOCSBRK,
     TIOCCBRK = bindings::LINUX_TIOCCBRK,
     TIOCGSID = bindings::LINUX_TIOCGSID,
+    // Not in the generated bindings, since bindgen can't evaluate the kernel's
+    // `sizeof(struct termios2)` (44 bytes on x86-64).
+    TCGETS2 = 0x802C542A,
+    TCSETS2 = 0x402C542B,
+    TCSETSW2 = 0x402C542C,
+    TCSETSF2 = 0x402C542D,
     TIOCGRS485 = bindings::LINUX_TIOCGRS485,
     TIOCSRS485 = bindings::LINUX_TIOCSRS485,
     TCGETX = bindings::LINUX_TCGETX,

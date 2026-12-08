@@ -612,7 +612,11 @@ impl LegacyTcpSocket {
             | IoctlRequest::TCSETAW
             | IoctlRequest::TCSETAF
             | IoctlRequest::TIOCGWINSZ
-            | IoctlRequest::TIOCSWINSZ => {
+            | IoctlRequest::TIOCSWINSZ
+            | IoctlRequest::TCGETS2
+            | IoctlRequest::TCSETS2
+            | IoctlRequest::TCSETSW2
+            | IoctlRequest::TCSETSF2 => {
                 // not a terminal
                 Err(Errno::ENOTTY.into())
             }

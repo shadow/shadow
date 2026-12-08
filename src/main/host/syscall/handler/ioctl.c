@@ -5,6 +5,7 @@
 
 #include "main/host/syscall/handler/ioctl.h"
 
+#include <asm/termbits.h>
 #include <errno.h>
 #include <linux/sockios.h>
 #include <stdbool.h>
@@ -39,7 +40,11 @@ static int _syscallhandler_ioctlFileHelper(SyscallHandler* sys, RegularFile* fil
         case TCSETAW:
         case TCSETAF:
         case TIOCGWINSZ:
-        case TIOCSWINSZ: {
+        case TIOCSWINSZ:
+        case TCGETS2:
+        case TCSETS2:
+        case TCSETSW2:
+        case TCSETSF2: {
             // not a terminal
             result = -ENOTTY;
             break;
