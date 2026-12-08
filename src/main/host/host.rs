@@ -698,7 +698,9 @@ impl Host {
     fn run_router(&self, event: RouterEvent) {
         let now = Worker::current_time().unwrap();
 
-        // Get a mutable router handle.
+        // Get a mutable router handle. This can fail if we are already running
+        // the router to handle a wakeup event, and it causes a socket to invoke
+        // notify_socket_has_packets(), which calls run_router() a second time.
         let Ok(mut router) = self.router.try_borrow_mut() else {
             // The router is currently running, defer handling the event.
             let task = TaskRef::new(move |host| host.run_router(event.clone()));
