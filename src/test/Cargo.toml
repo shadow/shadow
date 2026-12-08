@@ -47,6 +47,10 @@ name = "test_file_locks"
 path = "file_locks/test_file_locks.rs"
 
 [[bin]]
+name = "test_file_io"
+path = "file/test_file_io.rs"
+
+[[bin]]
 name = "test_sched_affinity"
 path = "sched_affinity/test_sched_affinity.rs"
 
