@@ -21,6 +21,7 @@
 #include <termios.h>
 #include <unistd.h>
 
+#include "lib/linux-api/linux-api.h"
 #include "test/test_glib_helpers.h"
 
 #include "test/test_common.h"
@@ -1091,7 +1092,7 @@ static void _test_dup() {
     assert_nonneg_errno(close(fd2));
 }
 
-static void _ioctl_check_enotty(int fd, int request) {
+static void _ioctl_check_enotty(int fd, unsigned long request) {
     struct termios term = {0};
     int rv = ioctl(fd, request, &term);
     g_assert_cmpint(rv, ==, -1);
@@ -1115,6 +1116,11 @@ static void _test_ioctl_tty() {
     _ioctl_check_enotty(fd, TCSETAF);
     _ioctl_check_enotty(fd, TIOCGWINSZ);
     _ioctl_check_enotty(fd, TIOCSWINSZ);
+    // glibc 2.42+ uses these in tcgetattr() and tcsetattr()
+    _ioctl_check_enotty(fd, LINUX_TCGETS2);
+    _ioctl_check_enotty(fd, LINUX_TCSETS2);
+    _ioctl_check_enotty(fd, LINUX_TCSETSW2);
+    _ioctl_check_enotty(fd, LINUX_TCSETSF2);
 
     // in glibc, isatty() calls tcgetattr() which makes the ioctl call
     int rv = isatty(fd);

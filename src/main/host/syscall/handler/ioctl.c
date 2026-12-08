@@ -10,6 +10,7 @@
 #include <stdbool.h>
 #include <sys/ioctl.h>
 
+#include "lib/linux-api/linux-api.h"
 #include "lib/logger/logger.h"
 #include "main/bindings/c/bindings.h"
 #include "main/host/descriptor/descriptor.h"
@@ -39,7 +40,11 @@ static int _syscallhandler_ioctlFileHelper(SyscallHandler* sys, RegularFile* fil
         case TCSETAW:
         case TCSETAF:
         case TIOCGWINSZ:
-        case TIOCSWINSZ: {
+        case TIOCSWINSZ:
+        case LINUX_TCGETS2:
+        case LINUX_TCSETS2:
+        case LINUX_TCSETSW2:
+        case LINUX_TCSETSF2: {
             // not a terminal
             result = -ENOTTY;
             break;
