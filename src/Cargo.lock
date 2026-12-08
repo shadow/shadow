@@ -3538,9 +3538,9 @@ dependencies = [
 
 [[package]]
 name = "system-deps"
-version = "9.0.0"
+version = "10.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8a0dae2cbca1f0ff93795713cfe0a4c02f760e3c0b8ae2ab4ec4045808ff429f"
+checksum = "3974f72a9ffbcd74f65488dca4296bf2bc1b41246e7531201a3ce046de6a539c"
 dependencies = [
  "cfg-expr",
  "heck",
