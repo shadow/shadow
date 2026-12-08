@@ -78,6 +78,7 @@ pub struct HostParameters {
     pub unblocked_vdso_latency: SimulationTime,
     pub strace_logging_options: Option<FmtOptions>,
     pub shim_log_level: LogLevel,
+    pub use_new_router: bool,
     pub use_new_tcp: bool,
     pub use_syscall_counters: bool,
 }
@@ -262,23 +263,35 @@ impl Host {
 
         let net_ns = NetworkNamespace::new(public_ip, pcap_options, params.qdisc);
 
-        let inet_tx_rate = RateLimit::BytesPerSecond(params.requested_bw_up_bits / 8);
+        // Models the network access link's rates.
+        let mut inet_tx_rate = RateLimit::BytesPerSecond(params.requested_bw_up_bits / 8);
         let inet_rx_rate = RateLimit::BytesPerSecond(params.requested_bw_down_bits / 8);
 
-        // Note: our rate limit configs below are meant to match the previous
-        // router/relay design where we popped packets from the netif according
-        // to the upstream rate limit, and we popped packets from the CoDel
-        // queue according to the downstream rate limit. For now, we mimic that
-        // same behavior within the new router design, but a future commit will
-        // change this behavior to model device rates separate from
-        // up/downstream rates.
-        let mut router = Router::new(RateLimit::Unlimited, inet_rx_rate);
-
-        // Now install routes and rate limits for our packet devices.
+        // Model interface device rates separately.
         // TODO: add new shadow config options if we want to allow users to
-        // restrict the rate of these device independent of the global
-        // upstream and downstream rates we configure in Router::new().
+        // restrict the rate of these devices.
+        let mut netif_tx_rate = RateLimit::Unlimited;
+        let netif_rx_rate = RateLimit::Unlimited;
 
+        // TODO: when we have a solid TCP congestion control algorithm that can
+        // withstand packet drops on the outgoing side (Bbr or Cubic), the new
+        // router can become the default and we can remove this entire block.
+        if !params.use_new_router {
+            // Here, our rate limit configs mimic the behavior of our previous
+            // router/relay design where we popped packets from the netif
+            // according to the upstream rate limit, and we popped packets from
+            // the CoDel queue according to the downstream rate limit.
+
+            // The netif models our upstream bandwidth rate limit.
+            netif_tx_rate = inet_tx_rate;
+
+            // The outgoing CoDel queue did not exist, so configure our new
+            // router to use it as a passthrough.
+            inet_tx_rate = RateLimit::Unlimited;
+        };
+
+        // Create router, install routes and rate limits for our packet devices.
+        let mut router = Router::new(inet_tx_rate, inet_rx_rate);
         // The localhost/loopback interface.
         router.attach_packet_device(
             net_ns.localhost.borrow().get_address(),
@@ -288,8 +301,8 @@ impl Host {
         // The default network-facing interface.
         router.attach_packet_device(
             net_ns.internet.borrow().get_address(),
-            inet_tx_rate, // See note above
-            RateLimit::Unlimited,
+            netif_tx_rate,
+            netif_rx_rate,
         );
 
         let in_notify_socket_has_packets = RootedCell::new(&root, false);

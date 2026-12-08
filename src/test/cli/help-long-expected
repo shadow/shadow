@@ -152,6 +152,10 @@ Experimental (Unstable and may change or be removed at any time, regardless of S
       --use-dynamic-runahead <bool>
           Update the minimum runahead dynamically throughout the simulation. [default: false]
 
+      --use-new-router <bool>
+          Use a rate limited CoDel queue in the upstream direction in addition to the downstream
+          direction. [default: false]
+
       --use-new-tcp <bool>
           Use the rust TCP implementation [default: false]
 
