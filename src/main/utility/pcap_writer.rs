@@ -22,8 +22,8 @@ impl<W: Write> PcapWriter<W> {
     }
 
     fn write_header(&mut self) -> std::io::Result<()> {
-        // magic number to show endianness
-        const MAGIC_NUMBER: u32 = 0xA1B2C3D4;
+        // magic number to show endianness and that timestamps have nanosecond resolution
+        const MAGIC_NUMBER: u32 = 0xA1B23C4D;
         const VERSION_MAJOR: u16 = 2;
         const VERSION_MINOR: u16 = 4;
         // GMT to local correction
@@ -56,7 +56,7 @@ impl<W: Write> PcapWriter<W> {
     pub fn write_packet(
         &mut self,
         ts_sec: u32,
-        ts_usec: u32,
+        ts_nsec: u32,
         packet: &[u8],
     ) -> std::io::Result<()> {
         let packet_len = u32::try_from(packet.len()).unwrap();
@@ -64,8 +64,8 @@ impl<W: Write> PcapWriter<W> {
 
         // timestamp (seconds): 4 bytes
         self.writer.write_all(&ts_sec.to_ne_bytes())?;
-        // timestamp (microseconds): 4 bytes
-        self.writer.write_all(&ts_usec.to_ne_bytes())?;
+        // timestamp (nanoseconds): 4 bytes
+        self.writer.write_all(&ts_nsec.to_ne_bytes())?;
 
         // captured packet length: 4 bytes
         self.writer.write_all(&packet_trunc_len.to_ne_bytes())?;
@@ -85,14 +85,14 @@ impl<W: Write + Seek> PcapWriter<W> {
     pub fn write_packet_fmt(
         &mut self,
         ts_sec: u32,
-        ts_usec: u32,
+        ts_nsec: u32,
         packet_len: u32,
         write_packet_fn: impl FnOnce(&mut Give<&mut W>) -> std::io::Result<()>,
     ) -> std::io::Result<()> {
         // timestamp (seconds): 4 bytes
         self.writer.write_all(&ts_sec.to_ne_bytes())?;
-        // timestamp (microseconds): 4 bytes
-        self.writer.write_all(&ts_usec.to_ne_bytes())?;
+        // timestamp (nanoseconds): 4 bytes
+        self.writer.write_all(&ts_nsec.to_ne_bytes())?;
 
         // position of the captured packet length field
         let pos_of_len = self.writer.stream_position()?;
@@ -158,7 +158,7 @@ mod tests {
         PcapWriter::new(&mut buf, 65535).unwrap();
 
         let expected_header = [
-            0xD4, 0xC3, 0xB2, 0xA1, 0x02, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x4D, 0x3C, 0xB2, 0xA1, 0x02, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
             0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00, 0x65, 0x00, 0x00, 0x00,
         ];
 
@@ -172,7 +172,7 @@ mod tests {
         pcap.write_packet(32, 128, &[0x01, 0x02, 0x03]).unwrap();
 
         let expected_header = [
-            0xD4, 0xC3, 0xB2, 0xA1, 0x02, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x4D, 0x3C, 0xB2, 0xA1, 0x02, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
             0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00, 0x65, 0x00, 0x00, 0x00,
         ];
         let expected_packet_header = [
@@ -204,7 +204,7 @@ mod tests {
         .unwrap();
 
         let expected_header = [
-            0xD4, 0xC3, 0xB2, 0xA1, 0x02, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x4D, 0x3C, 0xB2, 0xA1, 0x02, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
             0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00, 0x65, 0x00, 0x00, 0x00,
         ];
         let expected_packet_header = [
