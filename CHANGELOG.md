@@ -35,6 +35,9 @@ MINOR changes (backwards-compatible):
   codel queue in both the upstream and the downstream directions while modeling
   network bandwidth rate limits for each host. If not set, the default mimics
   the prior behavior, which only applied codel to downstream packets.
+* Pcap files now use the nanosecond-resolution pcap format, so packet
+  timestamps keep Shadow's full nanosecond precision instead of being truncated
+  to microseconds. (#3185)
   
 
 PATCH changes (bugfixes):

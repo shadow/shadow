@@ -606,7 +606,9 @@ Should Shadow generate pcap files?
 
 Logs all network input and output for this host in PCAP format (for viewing in
 e.g. wireshark). The pcap files will be stored in the host's data directory,
-for example `shadow.data/hosts/myhost/eth0.pcap`.
+for example `shadow.data/hosts/myhost/eth0.pcap`. The files use the
+nanosecond-resolution variant of the pcap format, which is supported by
+libpcap 1.5.0 and later and by current versions of wireshark.
 
 #### `hosts`
 

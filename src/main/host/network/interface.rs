@@ -197,10 +197,10 @@ impl NetworkInterface {
             let now = Worker::current_time().unwrap().to_abs_simtime();
 
             let ts_sec: u32 = now.as_secs().try_into().unwrap_or(u32::MAX);
-            let ts_usec: u32 = now.subsec_micros();
+            let ts_nsec: u32 = now.subsec_nanos();
             let packet_len: u32 = packet.len().try_into().unwrap_or(u32::MAX);
 
-            if let Err(e) = pcap.write_packet_fmt(ts_sec, ts_usec, packet_len, |writer| {
+            if let Err(e) = pcap.write_packet_fmt(ts_sec, ts_nsec, packet_len, |writer| {
                 packet.display_bytes(writer)
             }) {
                 // There was a non-recoverable error.
