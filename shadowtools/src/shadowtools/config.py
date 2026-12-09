@@ -84,6 +84,7 @@ class General(TypedDict, total=False):
 class Experimental(TypedDict, total=False):
     interface_qdisc: Union[Literal["fifo"], Literal["round-robin"]]
     max_unapplied_cpu_latency: str
+    pcap_use_nanos: bool
     report_errors_to_stderr: bool
     runahead: Union[str, None]
     scheduler: Union[Literal["thread-per-core"], Literal["thread-per-host"]]

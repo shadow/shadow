@@ -205,6 +205,7 @@ pub struct Bandwidth {
 #[derive(Debug, Clone, Copy)]
 pub struct PcapConfig {
     pub capture_size: u64,
+    pub use_nanos: bool,
 }
 
 /// For a host entry in the configuration options, build `HostInfo` object.
@@ -267,6 +268,7 @@ fn build_host(
                     .convert(units::SiPrefixUpper::Base)
                     .unwrap()
                     .value(),
+                use_nanos: config.experimental.pcap_use_nanos.unwrap(),
             }),
 
         // some options come from the config options and not the host options

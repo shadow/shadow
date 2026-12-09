@@ -2,18 +2,47 @@ use std::io::{Seek, SeekFrom, Write};
 
 use crate::utility::give::Give;
 
+/// The resolution of pcap packet timestamps.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum TimestampPrecision {
+    Microsecond,
+    Nanosecond,
+}
+
+impl TimestampPrecision {
+    fn magic_number(&self) -> u32 {
+        match self {
+            Self::Microsecond => 0xA1B2C3D4,
+            Self::Nanosecond => 0xA1B23C4D,
+        }
+    }
+
+    fn subsec_from_nanos(&self, ts_subsec_nanos: u32) -> u32 {
+        match self {
+            Self::Microsecond => ts_subsec_nanos / 1000,
+            Self::Nanosecond => ts_subsec_nanos,
+        }
+    }
+}
+
 pub struct PcapWriter<W: Write> {
     writer: W,
     capture_len: u32,
+    precision: TimestampPrecision,
 }
 
 impl<W: Write> PcapWriter<W> {
     /// A new packet capture writer. Each packet (header and payload) captured will be truncated to
     /// a length `capture_len`.
-    pub fn new(writer: W, capture_len: u32) -> std::io::Result<Self> {
+    pub fn new(
+        writer: W,
+        capture_len: u32,
+        precision: TimestampPrecision,
+    ) -> std::io::Result<Self> {
         let mut rv = PcapWriter {
             writer,
             capture_len,
+            precision,
         };
 
         rv.write_header()?;
@@ -22,8 +51,6 @@ impl<W: Write> PcapWriter<W> {
     }
 
     fn write_header(&mut self) -> std::io::Result<()> {
-        // magic number to show endianness
-        const MAGIC_NUMBER: u32 = 0xA1B2C3D4;
         const VERSION_MAJOR: u16 = 2;
         const VERSION_MINOR: u16 = 4;
         // GMT to local correction
@@ -33,8 +60,9 @@ impl<W: Write> PcapWriter<W> {
         // data link type (LINKTYPE_RAW)
         const NETWORK: u32 = 101;
 
-        // magic number: 4 bytes
-        self.writer.write_all(&MAGIC_NUMBER.to_ne_bytes())?;
+        // magic number to show endianness and timestamp resolution: 4 bytes
+        self.writer
+            .write_all(&self.precision.magic_number().to_ne_bytes())?;
         // major version: 2 bytes
         self.writer.write_all(&VERSION_MAJOR.to_ne_bytes())?;
         // minor version: 2 bytes
@@ -52,20 +80,27 @@ impl<W: Write> PcapWriter<W> {
         Ok(())
     }
 
+    /// Write the packet timestamp, truncated to the writer's precision.
+    fn write_timestamp(&mut self, ts_sec: u32, ts_subsec_nanos: u32) -> std::io::Result<()> {
+        // timestamp (seconds): 4 bytes
+        self.writer.write_all(&ts_sec.to_ne_bytes())?;
+        // timestamp (microseconds or nanoseconds): 4 bytes
+        let ts_subsec = self.precision.subsec_from_nanos(ts_subsec_nanos);
+        self.writer.write_all(&ts_subsec.to_ne_bytes())?;
+        Ok(())
+    }
+
     /// Write a packet from a buffer.
     pub fn write_packet(
         &mut self,
         ts_sec: u32,
-        ts_usec: u32,
+        ts_subsec_nanos: u32,
         packet: &[u8],
     ) -> std::io::Result<()> {
         let packet_len = u32::try_from(packet.len()).unwrap();
         let packet_trunc_len = std::cmp::min(packet_len, self.capture_len);
 
-        // timestamp (seconds): 4 bytes
-        self.writer.write_all(&ts_sec.to_ne_bytes())?;
-        // timestamp (microseconds): 4 bytes
-        self.writer.write_all(&ts_usec.to_ne_bytes())?;
+        self.write_timestamp(ts_sec, ts_subsec_nanos)?;
 
         // captured packet length: 4 bytes
         self.writer.write_all(&packet_trunc_len.to_ne_bytes())?;
@@ -85,14 +120,11 @@ impl<W: Write + Seek> PcapWriter<W> {
     pub fn write_packet_fmt(
         &mut self,
         ts_sec: u32,
-        ts_usec: u32,
+        ts_subsec_nanos: u32,
         packet_len: u32,
         write_packet_fn: impl FnOnce(&mut Give<&mut W>) -> std::io::Result<()>,
     ) -> std::io::Result<()> {
-        // timestamp (seconds): 4 bytes
-        self.writer.write_all(&ts_sec.to_ne_bytes())?;
-        // timestamp (microseconds): 4 bytes
-        self.writer.write_all(&ts_usec.to_ne_bytes())?;
+        self.write_timestamp(ts_sec, ts_subsec_nanos)?;
 
         // position of the captured packet length field
         let pos_of_len = self.writer.stream_position()?;
@@ -152,29 +184,37 @@ mod tests {
 
     use super::*;
 
+    const MICRO_HEADER: [u8; 24] = [
+        0xD4, 0xC3, 0xB2, 0xA1, 0x02, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0xFF, 0xFF, 0x00, 0x00, 0x65, 0x00, 0x00, 0x00,
+    ];
+
+    const NANO_HEADER: [u8; 24] = [
+        0x4D, 0x3C, 0xB2, 0xA1, 0x02, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0xFF, 0xFF, 0x00, 0x00, 0x65, 0x00, 0x00, 0x00,
+    ];
+
     #[test]
     fn test_empty_pcap_writer() {
         let mut buf = vec![];
-        PcapWriter::new(&mut buf, 65535).unwrap();
+        PcapWriter::new(&mut buf, 65535, TimestampPrecision::Microsecond).unwrap();
+        assert_eq!(buf, MICRO_HEADER);
+    }
 
-        let expected_header = [
-            0xD4, 0xC3, 0xB2, 0xA1, 0x02, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00, 0x65, 0x00, 0x00, 0x00,
-        ];
-
-        assert_eq!(buf, expected_header);
+    #[test]
+    fn test_empty_pcap_writer_nanosecond() {
+        let mut buf = vec![];
+        PcapWriter::new(&mut buf, 65535, TimestampPrecision::Nanosecond).unwrap();
+        assert_eq!(buf, NANO_HEADER);
     }
 
     #[test]
     fn test_write_packet() {
         let mut buf = vec![];
-        let mut pcap = PcapWriter::new(&mut buf, 65535).unwrap();
-        pcap.write_packet(32, 128, &[0x01, 0x02, 0x03]).unwrap();
+        let mut pcap = PcapWriter::new(&mut buf, 65535, TimestampPrecision::Microsecond).unwrap();
+        // should be truncated to 128 microseconds
+        pcap.write_packet(32, 128_999, &[0x01, 0x02, 0x03]).unwrap();
 
-        let expected_header = [
-            0xD4, 0xC3, 0xB2, 0xA1, 0x02, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00, 0x65, 0x00, 0x00, 0x00,
-        ];
         let expected_packet_header = [
             0x20, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x03, 0x00,
             0x00, 0x00,
@@ -184,7 +224,31 @@ mod tests {
         assert_eq!(
             buf,
             [
-                &expected_header[..],
+                &MICRO_HEADER[..],
+                &expected_packet_header[..],
+                &expected_payload[..]
+            ]
+            .concat()
+        );
+    }
+
+    #[test]
+    fn test_write_packet_nanosecond() {
+        let mut buf = vec![];
+        let mut pcap = PcapWriter::new(&mut buf, 65535, TimestampPrecision::Nanosecond).unwrap();
+        pcap.write_packet(32, 123_456_789, &[0x01, 0x02, 0x03])
+            .unwrap();
+
+        let expected_packet_header = [
+            0x20, 0x00, 0x00, 0x00, 0x15, 0xCD, 0x5B, 0x07, 0x03, 0x00, 0x00, 0x00, 0x03, 0x00,
+            0x00, 0x00,
+        ];
+        let expected_payload = [0x01, 0x02, 0x03];
+
+        assert_eq!(
+            buf,
+            [
+                &NANO_HEADER[..],
                 &expected_packet_header[..],
                 &expected_payload[..]
             ]
@@ -195,18 +259,14 @@ mod tests {
     #[test]
     fn test_write_packet_fmt() {
         let mut buf = Cursor::new(vec![]);
-        let mut pcap = PcapWriter::new(&mut buf, 65535).unwrap();
-        pcap.write_packet_fmt(32, 128, 3, |writer| {
+        let mut pcap = PcapWriter::new(&mut buf, 65535, TimestampPrecision::Microsecond).unwrap();
+        pcap.write_packet_fmt(32, 128_000, 3, |writer| {
             writer.write_all(&[0x01])?;
             writer.write_all(&[0x02])?;
             writer.write_all(&[0x03])
         })
         .unwrap();
 
-        let expected_header = [
-            0xD4, 0xC3, 0xB2, 0xA1, 0x02, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00, 0x65, 0x00, 0x00, 0x00,
-        ];
         let expected_packet_header = [
             0x20, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x03, 0x00,
             0x00, 0x00,
@@ -218,7 +278,37 @@ mod tests {
         assert_eq!(
             buf,
             [
-                &expected_header[..],
+                &MICRO_HEADER[..],
+                &expected_packet_header[..],
+                &expected_payload[..]
+            ]
+            .concat()
+        );
+    }
+
+    #[test]
+    fn test_write_packet_fmt_nanosecond() {
+        let mut buf = Cursor::new(vec![]);
+        let mut pcap = PcapWriter::new(&mut buf, 65535, TimestampPrecision::Nanosecond).unwrap();
+        pcap.write_packet_fmt(32, 123_456_789, 3, |writer| {
+            writer.write_all(&[0x01])?;
+            writer.write_all(&[0x02])?;
+            writer.write_all(&[0x03])
+        })
+        .unwrap();
+
+        let expected_packet_header = [
+            0x20, 0x00, 0x00, 0x00, 0x15, 0xCD, 0x5B, 0x07, 0x03, 0x00, 0x00, 0x00, 0x03, 0x00,
+            0x00, 0x00,
+        ];
+        let expected_payload = [0x01, 0x02, 0x03];
+
+        let buf = buf.into_inner();
+
+        assert_eq!(
+            buf,
+            [
+                &NANO_HEADER[..],
                 &expected_packet_header[..],
                 &expected_payload[..]
             ]

@@ -47,6 +47,7 @@ use crate::host::thread::{Thread, ThreadId};
 use crate::network::router::{Router, RouterContext, RouterEvent};
 use crate::network::{PacketDevice, RateLimit};
 use crate::utility;
+use crate::utility::pcap_writer::TimestampPrecision;
 #[cfg(feature = "perf_timers")]
 use crate::utility::perf_timer::PerfTimer;
 
@@ -259,6 +260,11 @@ impl Host {
         let pcap_options = params.pcap_config.as_ref().map(|x| PcapOptions {
             path: data_dir_path.clone(),
             capture_size_bytes: x.capture_size.try_into().unwrap(),
+            timestamp_precision: if x.use_nanos {
+                TimestampPrecision::Nanosecond
+            } else {
+                TimestampPrecision::Microsecond
+            },
         });
 
         let net_ns = NetworkNamespace::new(public_ip, pcap_options, params.qdisc);
