@@ -1284,8 +1284,19 @@ fn test_validate_context() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+// The signal and signal code received by `signal_action`, if any.
+fn raised_signal_and_code() -> Option<(Signal, SignalCode)> {
+    let record = signal_channel().recv()?;
+    let code = match record.info.unwrap().si_code {
+        0 => SignalCode::SI_USER,
+        -6 => SignalCode::SI_TKILL,
+        code => panic!("Unexpected signal code {code}"),
+    };
+    Some((Signal::try_from(record.signal).unwrap(), code))
+}
+
 // Test that writes failing with EPIPE raise SIGPIPE for pipes and stream sockets, unless
-// MSG_NOSIGNAL is set.
+// MSG_NOSIGNAL or RWF_NOSIGNAL is set.
 fn test_sigpipe() -> Result<(), Box<dyn Error>> {
     let set_sigpipe_handler = |handler| unsafe {
         signal::sigaction(
@@ -1296,28 +1307,11 @@ fn test_sigpipe() -> Result<(), Box<dyn Error>> {
     };
     set_sigpipe_handler(signal::SigHandler::SigAction(signal_action));
 
-    let check_signal = |expect_sigpipe: bool| {
-        assert_eq!(
-            signal_channel()
-                .recv()
-                .map(|r| (r.signal, r.info.unwrap().si_code)),
-            expect_sigpipe.then_some((libc::SIGPIPE, SignalCode::SI_USER as i32)),
-        );
-    };
+    let sigpipe = Some((Signal::SIGPIPE, SignalCode::SI_USER));
 
-    // Write if `flags` is `None`, otherwise send.
-    let check = |fd: RawFd, flags: Option<MsgFlags>, expect_sigpipe: bool| {
-        let rv = match flags {
-            None => unistd::write(fd, &[0]),
-            Some(flags) => socket::send(fd, &[0], flags),
-        };
-        assert_eq!(rv, Err(Errno::EPIPE));
-        check_signal(expect_sigpipe);
-    };
-
-    // Write with pwritev2()'s RWF_NOSIGNAL, which should never raise SIGPIPE. Older kernels don't
+    // Write one byte with pwritev2() and RWF_NOSIGNAL. Returns `None` if the kernel is too old to
     // support the flag.
-    let check_rwf_nosignal = |fd: RawFd| {
+    let pwritev2_nosignal = |fd: RawFd| {
         let buf = [0u8];
         let iov = libc::iovec {
             iov_base: buf.as_ptr() as *mut _,
@@ -1326,37 +1320,53 @@ fn test_sigpipe() -> Result<(), Box<dyn Error>> {
         let rv = Errno::result(unsafe {
             libc::pwritev2(fd, &iov, 1, -1, RwfFlags::RWF_NOSIGNAL.bits())
         });
-        if rv == Err(Errno::EOPNOTSUPP) && !running_in_shadow() {
-            return;
-        }
-        assert_eq!(rv, Err(Errno::EPIPE));
-        check_signal(false);
+        (running_in_shadow() || rv != Err(Errno::EOPNOTSUPP)).then_some(rv)
     };
 
     let (read_fd, write_fd) = unistd::pipe()?;
     unistd::close(read_fd)?;
+
     // Zero-byte writes succeed even with no readers.
-    assert_eq!(unistd::write(write_fd, &[])?, 0);
-    check_signal(false);
-    assert_eq!(nix::sys::uio::writev(write_fd, &[IoSlice::new(&[])])?, 0);
-    check_signal(false);
-    check(write_fd, None, true);
-    check_rwf_nosignal(write_fd);
+    assert_eq!(unistd::write(write_fd, &[]), Ok(0));
+    assert_eq!(nix::sys::uio::writev(write_fd, &[IoSlice::new(&[])]), Ok(0));
+    assert_eq!(raised_signal_and_code(), None);
+
+    assert_eq!(unistd::write(write_fd, &[0]), Err(Errno::EPIPE));
+    assert_eq!(raised_signal_and_code(), sigpipe);
+
+    if let Some(rv) = pwritev2_nosignal(write_fd) {
+        assert_eq!(rv, Err(Errno::EPIPE));
+        assert_eq!(raised_signal_and_code(), None);
+    }
     unistd::close(write_fd)?;
 
-    for (sock_type, raises) in [(SockType::Stream, true), (SockType::SeqPacket, false)] {
+    for (sock_type, expected_signal) in [(SockType::Stream, sigpipe), (SockType::SeqPacket, None)] {
         let (fd, peer) =
             socket::socketpair(AddressFamily::Unix, sock_type, None, SockFlag::empty())?;
         unistd::close(peer)?;
+
         // An empty writev() returns 0 without reaching the socket, but an empty write() doesn't.
-        assert_eq!(nix::sys::uio::writev(fd, &[IoSlice::new(&[])])?, 0);
-        check_signal(false);
+        assert_eq!(nix::sys::uio::writev(fd, &[IoSlice::new(&[])]), Ok(0));
+        assert_eq!(raised_signal_and_code(), None);
         assert_eq!(unistd::write(fd, &[]), Err(Errno::EPIPE));
-        check_signal(raises);
-        check(fd, None, raises);
-        check(fd, Some(MsgFlags::empty()), raises);
-        check(fd, Some(MsgFlags::MSG_NOSIGNAL), false);
-        check_rwf_nosignal(fd);
+        assert_eq!(raised_signal_and_code(), expected_signal);
+
+        assert_eq!(unistd::write(fd, &[0]), Err(Errno::EPIPE));
+        assert_eq!(raised_signal_and_code(), expected_signal);
+
+        assert_eq!(socket::send(fd, &[0], MsgFlags::empty()), Err(Errno::EPIPE));
+        assert_eq!(raised_signal_and_code(), expected_signal);
+
+        assert_eq!(
+            socket::send(fd, &[0], MsgFlags::MSG_NOSIGNAL),
+            Err(Errno::EPIPE)
+        );
+        assert_eq!(raised_signal_and_code(), None);
+
+        if let Some(rv) = pwritev2_nosignal(fd) {
+            assert_eq!(rv, Err(Errno::EPIPE));
+            assert_eq!(raised_signal_and_code(), None);
+        }
         unistd::close(fd)?;
     }
 
@@ -1367,10 +1377,19 @@ fn test_sigpipe() -> Result<(), Box<dyn Error>> {
         SockFlag::empty(),
         None,
     )?;
-    check(tcp, Some(MsgFlags::empty()), true);
-    check(tcp, Some(MsgFlags::MSG_NOSIGNAL), false);
+    assert_eq!(
+        socket::send(tcp, &[0], MsgFlags::empty()),
+        Err(Errno::EPIPE)
+    );
+    assert_eq!(raised_signal_and_code(), sigpipe);
+    assert_eq!(
+        socket::send(tcp, &[0], MsgFlags::MSG_NOSIGNAL),
+        Err(Errno::EPIPE)
+    );
+    assert_eq!(raised_signal_and_code(), None);
     unistd::close(tcp)?;
 
+    // UDP returns EPIPE after shutdown, but doesn't raise SIGPIPE.
     let udp = socket::socket(
         AddressFamily::Inet,
         SockType::Datagram,
@@ -1379,7 +1398,11 @@ fn test_sigpipe() -> Result<(), Box<dyn Error>> {
     )?;
     socket::connect(udp, &socket::SockaddrIn::new(127, 0, 0, 1, 9))?;
     socket::shutdown(udp, socket::Shutdown::Write)?;
-    check(udp, Some(MsgFlags::empty()), false);
+    assert_eq!(
+        socket::send(udp, &[0], MsgFlags::empty()),
+        Err(Errno::EPIPE)
+    );
+    assert_eq!(raised_signal_and_code(), None);
     unistd::close(udp)?;
 
     // Restore the Rust runtime's default.
