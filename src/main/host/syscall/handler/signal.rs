@@ -12,7 +12,6 @@ use crate::host::descriptor::socket::inet::InetSocket;
 use crate::host::descriptor::socket::unix::UnixSocketType;
 use crate::host::process::Process;
 use crate::host::syscall::handler::{SyscallContext, SyscallHandler, ThreadContext};
-use crate::host::syscall::types::SyscallError;
 use crate::host::thread::Thread;
 
 impl SyscallHandler {
@@ -254,32 +253,22 @@ impl SyscallHandler {
         assert!(was_scheduled);
     }
 
-    /// Raise SIGPIPE on the thread in `objs` if a write to `file` failed with `EPIPE`, as Linux
-    /// does for pipes, unix stream sockets, and TCP sockets, unless `flags` has `MSG_NOSIGNAL`.
-    pub(super) fn sigpipe_on_epipe<T>(
-        objs: &ThreadContext,
-        file: &File,
-        flags: std::ffi::c_int,
-        result: &Result<T, SyscallError>,
-    ) {
-        if !matches!(result, Err(e) if *e == Errno::EPIPE.into()) || flags & libc::MSG_NOSIGNAL != 0
-        {
-            return;
-        }
-
-        let raises_sigpipe = match file {
+    /// Whether Linux raises SIGPIPE when a write to `file` fails with `EPIPE`.
+    pub(super) fn file_raises_sigpipe(file: &File) -> bool {
+        match file {
             File::Pipe(_) => true,
             File::Socket(Socket::Inet(InetSocket::Tcp(_) | InetSocket::LegacyTcp(_))) => true,
             File::Socket(Socket::Unix(socket)) => {
                 socket.borrow().socket_type() == UnixSocketType::Stream
             }
             _ => false,
-        };
-
-        if raises_sigpipe {
-            let siginfo = siginfo_t::new_for_kill(Signal::SIGPIPE, objs.process.id().into(), 0);
-            Self::signal_thread_with_info(objs, objs.thread, &siginfo);
         }
+    }
+
+    /// Raise SIGPIPE on the thread in `objs`, like Linux does for a write that fails with `EPIPE`.
+    pub(super) fn raise_sigpipe(objs: &ThreadContext) {
+        let siginfo = siginfo_t::new_for_kill(Signal::SIGPIPE, objs.process.id().into(), 0);
+        Self::signal_thread_with_info(objs, objs.thread, &siginfo);
     }
 
     log_syscall!(
