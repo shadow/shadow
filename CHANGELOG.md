@@ -35,6 +35,8 @@ MINOR changes (backwards-compatible):
   codel queue in both the upstream and the downstream directions while modeling
   network bandwidth rate limits for each host. If not set, the default mimics
   the prior behavior, which only applied codel to downstream packets.
+* Writes that fail with `EPIPE` on pipes, unix stream sockets, and TCP sockets
+  now raise `SIGPIPE`, unless `MSG_NOSIGNAL` is set. (#2075)
   
 
 PATCH changes (bugfixes):
