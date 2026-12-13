@@ -106,20 +106,6 @@ pub struct SyscallCondition {
 }
 
 impl SyscallCondition {
-    /// "Steal" from a C pointer. i.e. doesn't increase ref count, but will decrease the ref count
-    /// when dropped.
-    ///
-    /// # Safety
-    ///
-    /// `ptr` must point to a valid object that will not be accessed by other threads
-    /// for the lifetime of this object.
-    pub unsafe fn consume_from_c(ptr: *mut cshadow::SysCallCondition) -> Self {
-        assert!(!ptr.is_null());
-        Self {
-            condition: Some(unsafe { SyscallConditionRefMut::borrow_from_c(ptr) }),
-        }
-    }
-
     /// Constructor.
     // TODO: Add support for taking a Timer, ideally after we have a Rust
     // implementation or wrapper.

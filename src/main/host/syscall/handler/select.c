@@ -78,7 +78,8 @@ static SyscallReturn _syscallhandler_select_helper(SyscallHandler* sys, int nfds
     }
 
     SyscallReturn scr = _syscallhandler_pollHelper(sys, pfds, (nfds_t)nfds_max, timeout);
-    if (scr.tag == SYSCALL_RETURN_BLOCK ||
+    if (scr.tag == SYSCALL_RETURN_BLOCK_FILE ||
+        scr.tag == SYSCALL_RETURN_BLOCK_FILE_TIMEOUT ||
         (scr.tag == SYSCALL_RETURN_DONE && syscallreturn_done(&scr)->retval.as_i64 < 0)) {
         goto done;
     }

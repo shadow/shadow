@@ -105,6 +105,7 @@ fn run_cbindgen(build_common: &ShadowBuildCommon) {
             // Manual forward declarations of C structs that we need,
             // since we can't include the corresponding header files without
             // circular definitions.
+            v.push_str("typedef struct _LegacyFile LegacyFile;");
             v.push_str("typedef struct _SysCallCondition SysCallCondition;");
             Some(v)
         };
@@ -298,9 +299,10 @@ fn run_bindgen(build_common: &ShadowBuildCommon) {
         .raw_line("")
         .raw_line("use linux_api::stat::linux_stat;")
         .raw_line("")
-        // We have to manually generated the SysCallCondition opaque type.
-        // bindgen skip auto-generating it because it's forward-declared in the cbindgen
+        // We have to manually generate the LegacyFile and SysCallCondition opaque types.
+        // bindgen skipped auto-generating them as they are forward-declared in the cbindgen
         // generated headers, which we blocklist.
+        .raw_line("pub type LegacyFile = __BindgenOpaqueArray8<[u8; 40usize]>;")
         .raw_line("#[repr(C)]")
         .raw_line("pub struct SysCallCondition{")
         .raw_line("    _unused: [u8; 0],")

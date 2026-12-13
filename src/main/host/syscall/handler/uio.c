@@ -147,12 +147,9 @@ static SyscallReturn _syscallhandler_readvHelper(SyscallHandler* sys, int fd,
                         result = syscallreturn_done(&scr)->retval.as_i64;
                         break;
                     }
-                    case SYSCALL_RETURN_BLOCK: {
+                    case SYSCALL_RETURN_BLOCK_FILE: 
+                    case SYSCALL_RETURN_BLOCK_FILE_TIMEOUT: {
                         // assume that there was no timer, and that we're blocked on this socket
-                        // Drop any state stored in the scr instance made by the
-                        // read helper, because we're going to make our own new
-                        // return value instance below.
-                        syscallreturn_blockedDrop(&scr);
                         result = -EWOULDBLOCK;
                         break;
                     }
@@ -270,12 +267,9 @@ static SyscallReturn _syscallhandler_writevHelper(SyscallHandler* sys, int fd,
                         result = syscallreturn_done(&scr)->retval.as_i64;
                         break;
                     }
-                    case SYSCALL_RETURN_BLOCK: {
+                    case SYSCALL_RETURN_BLOCK_FILE:
+                    case SYSCALL_RETURN_BLOCK_FILE_TIMEOUT: {
                         // assume that there was no timer, and that we're blocked on this socket
-                        // Drop any state stored in the scr instance made by the
-                        // write helper, because we're going to make our own new
-                        // return value instance below.
-                        syscallreturn_blockedDrop(&scr);
                         result = -EWOULDBLOCK;
                         break;
                     }

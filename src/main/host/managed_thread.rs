@@ -33,7 +33,7 @@ use super::syscall::condition::SyscallCondition;
 use crate::core::worker::{WORKER_SHARED, Worker};
 use crate::cshadow;
 use crate::host::syscall::handler::SyscallHandler;
-use crate::host::syscall::types::{ForeignArrayPtr, SyscallReturn};
+use crate::host::syscall::types::{ForeignArrayPtr, SyscallError};
 use crate::utility::{VerifyPluginPathError, inject_preloads, syscall, verify_plugin_path};
 
 /// The ManagedThread's state after having been allowed to execute some code.
@@ -274,29 +274,37 @@ impl ManagedThread {
                         return ResumeResult::ExitedThread(return_code);
                     }
 
-                    let scr = syscall_handler.syscall(ctx, &syscall.syscall_args).into();
+                    let result = syscall_handler.syscall(ctx, &syscall.syscall_args);
 
                     // remove the mthread's old syscall condition since it's no longer needed
                     ctx.thread.cleanup_syscall_condition();
 
                     assert!(self.is_running());
 
-                    match scr {
-                        SyscallReturn::Block(b) => {
-                            return ResumeResult::Blocked(unsafe {
-                                SyscallCondition::consume_from_c(b.cond)
-                            });
-                        }
-                        SyscallReturn::Done(d) => self.continue_plugin(
+                    match result {
+                        Ok(reg) => self.continue_plugin(
                             ctx.host,
                             &ShimEventToShim::SyscallComplete(ShimEventSyscallComplete {
-                                retval: d.retval,
-                                restartable: d.restartable,
+                                retval: reg,
+                                // N/A for non-error result (and non-EINTR result in particular)
+                                restartable: false,
                             }),
                         ),
-                        SyscallReturn::Native => {
-                            self.continue_plugin(ctx.host, &ShimEventToShim::SyscallDoNative)
-                        }
+                        Err(e) => match e {
+                            SyscallError::Failed(failed) => self.continue_plugin(
+                                ctx.host,
+                                &ShimEventToShim::SyscallComplete(ShimEventSyscallComplete {
+                                    retval: (-(i64::from(failed.errno))).into(),
+                                    restartable: failed.restartable,
+                                }),
+                            ),
+                            SyscallError::Blocked(blocked) => {
+                                return ResumeResult::Blocked(blocked.condition);
+                            }
+                            SyscallError::Native => {
+                                self.continue_plugin(ctx.host, &ShimEventToShim::SyscallDoNative)
+                            }
+                        },
                     }
                 }
                 ShimEventToShadow::AddThreadRes(res) => {
