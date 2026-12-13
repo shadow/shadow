@@ -82,6 +82,10 @@ Host Defaults (Default options for hosts):
       --pcap-enabled <bool>
           Should shadow generate pcap files? [default: false]
 
+      --pcap-nanosecond-timestamps <bool>
+          Should pcap files use nanosecond-resolution timestamps instead of microsecond-resolution
+          timestamps? [default: false]
+
 Experimental (Unstable and may change or be removed at any time, regardless of Shadow version):
       --interface-qdisc <mode>
           The queueing discipline to use at the network interface [default: "fifo"]

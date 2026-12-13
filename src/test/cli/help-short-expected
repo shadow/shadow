@@ -50,10 +50,16 @@ Network (Override network options):
                                   is required to be complete. [default: true]
 
 Host Defaults (Default options for hosts):
-      --host-log-level <level>     Log level at which to print node messages [default: null]
-      --pcap-capture-size <bytes>  How much data to capture per packet (header and payload) if pcap
-                                   logging is enabled [default: "65535 B"]
-      --pcap-enabled <bool>        Should shadow generate pcap files? [default: false]
+      --host-log-level <level>
+          Log level at which to print node messages [default: null]
+      --pcap-capture-size <bytes>
+          How much data to capture per packet (header and payload) if pcap logging is enabled
+          [default: "65535 B"]
+      --pcap-enabled <bool>
+          Should shadow generate pcap files? [default: false]
+      --pcap-nanosecond-timestamps <bool>
+          Should pcap files use nanosecond-resolution timestamps instead of microsecond-resolution
+          timestamps? [default: false]
 
 If units are not specified, all values are assumed to be given in their base unit (seconds, bytes,
 bits, etc). Units can optionally be specified (for example: '1024 B', '1024 bytes', '1 KiB', '1

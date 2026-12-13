@@ -205,6 +205,7 @@ pub struct Bandwidth {
 #[derive(Debug, Clone, Copy)]
 pub struct PcapConfig {
     pub capture_size: u64,
+    pub nanosecond_timestamps: bool,
 }
 
 /// For a host entry in the configuration options, build `HostInfo` object.
@@ -267,6 +268,7 @@ fn build_host(
                     .convert(units::SiPrefixUpper::Base)
                     .unwrap()
                     .value(),
+                nanosecond_timestamps: host.host_options.pcap_nanosecond_timestamps.unwrap(),
             }),
 
         // some options come from the config options and not the host options
