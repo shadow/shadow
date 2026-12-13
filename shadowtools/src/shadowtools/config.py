@@ -113,6 +113,7 @@ class HostOptions(TypedDict, total=False):
     log_level: Union[LogLevel, None]
     pcap_capture_size: Union[str, int]
     pcap_enabled: bool
+    pcap_nanosecond_timestamps: bool
 
 
 class Exited(TypedDict):

@@ -102,6 +102,7 @@ hosts:
 - [`host_option_defaults.log_level`](#host_option_defaultslog_level)
 - [`host_option_defaults.pcap_capture_size`](#host_option_defaultspcap_capture_size)
 - [`host_option_defaults.pcap_enabled`](#host_option_defaultspcap_enabled)
+- [`host_option_defaults.pcap_nanosecond_timestamps`](#host_option_defaultspcap_nanosecond_timestamps)
 - [`hosts`](#hosts)
 - [`hosts.<hostname>.bandwidth_down`](#hostshostnamebandwidth_down)
 - [`hosts.<hostname>.bandwidth_up`](#hostshostnamebandwidth_up)
@@ -606,9 +607,23 @@ Should Shadow generate pcap files?
 
 Logs all network input and output for this host in PCAP format (for viewing in
 e.g. wireshark). The pcap files will be stored in the host's data directory,
-for example `shadow.data/hosts/myhost/eth0.pcap`. The files use the
-nanosecond-resolution variant of the pcap format, which is supported by
-libpcap 1.5.0 and later and by current versions of wireshark.
+for example `shadow.data/hosts/myhost/eth0.pcap`.
+
+#### `host_option_defaults.pcap_nanosecond_timestamps`
+
+Default: false  
+Type: Bool
+
+Should pcap files use nanosecond-resolution timestamps instead of
+microsecond-resolution timestamps?
+
+By default, pcap files use the classic pcap format (magic number `0xa1b2c3d4`),
+which stores packet timestamps with microsecond resolution, so Shadow's
+nanosecond simulation times are truncated to microseconds. If enabled, pcap
+files use the nanosecond-resolution variant of the pcap format (magic number
+`0xa1b23c4d`) and keep the full nanosecond timestamps. This variant is supported
+by libpcap 1.5.0 and later (and so tcpdump) and by wireshark, but some other
+pcap parsers only accept the classic format.
 
 #### `hosts`
 

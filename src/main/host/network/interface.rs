@@ -14,7 +14,7 @@ use crate::network::PacketDevice;
 use crate::network::packet::{IanaProtocol, PacketRc, PacketStatus};
 use crate::utility::ObjectCounter;
 use crate::utility::callback_queue::CallbackQueue;
-use crate::utility::pcap_writer::{PacketDisplay, PcapWriter};
+use crate::utility::pcap_writer::{PacketDisplay, PcapWriter, TimestampPrecision};
 
 /// The priority used by the fifo qdisc to choose the next socket to send a packet from.
 pub type FifoPacketPriority = u64;
@@ -23,6 +23,7 @@ pub type FifoPacketPriority = u64;
 pub struct PcapOptions {
     pub path: PathBuf,
     pub capture_size_bytes: u32,
+    pub timestamp_precision: TimestampPrecision,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -47,7 +48,11 @@ fn setup_pcap_writer(
     options: &PcapOptions,
 ) -> std::io::Result<PcapWriter<BufWriter<File>>> {
     let file = File::create(options.path.join(format!("{name}.pcap")))?;
-    PcapWriter::new(BufWriter::new(file), options.capture_size_bytes)
+    PcapWriter::new(
+        BufWriter::new(file),
+        options.capture_size_bytes,
+        options.timestamp_precision,
+    )
 }
 
 /// Represents a network device that can send and receive packets.
@@ -197,10 +202,11 @@ impl NetworkInterface {
             let now = Worker::current_time().unwrap().to_abs_simtime();
 
             let ts_sec: u32 = now.as_secs().try_into().unwrap_or(u32::MAX);
-            let ts_nsec: u32 = now.subsec_nanos();
+            // the pcap writer truncates this to microseconds if needed
+            let ts_subsec_nanos: u32 = now.subsec_nanos();
             let packet_len: u32 = packet.len().try_into().unwrap_or(u32::MAX);
 
-            if let Err(e) = pcap.write_packet_fmt(ts_sec, ts_nsec, packet_len, |writer| {
+            if let Err(e) = pcap.write_packet_fmt(ts_sec, ts_subsec_nanos, packet_len, |writer| {
                 packet.display_bytes(writer)
             }) {
                 // There was a non-recoverable error.

@@ -608,6 +608,12 @@ pub struct HostDefaultOptions {
     #[clap(long, value_name = "bytes")]
     #[clap(help = HOST_HELP.get("pcap_capture_size").unwrap().as_str())]
     pub pcap_capture_size: Option<units::Bytes<units::SiPrefixUpper>>,
+
+    /// Should pcap files use nanosecond-resolution timestamps instead of microsecond-resolution
+    /// timestamps?
+    #[clap(long, value_name = "bool")]
+    #[clap(help = HOST_HELP.get("pcap_nanosecond_timestamps").unwrap().as_str())]
+    pub pcap_nanosecond_timestamps: Option<bool>,
 }
 
 impl HostDefaultOptions {
@@ -619,6 +625,7 @@ impl HostDefaultOptions {
             // capture all the data available from the packet". The maximum length of an IP packet
             // (including the header) is 65535 bytes.
             pcap_capture_size: Some(units::Bytes::new(65535, units::SiPrefixUpper::Base)),
+            pcap_nanosecond_timestamps: Some(false),
         }
     }
 
@@ -641,6 +648,7 @@ impl Default for HostDefaultOptions {
             log_level: None,
             pcap_enabled: None,
             pcap_capture_size: None,
+            pcap_nanosecond_timestamps: None,
         }
     }
 }
