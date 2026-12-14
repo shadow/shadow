@@ -2,7 +2,7 @@ use linux_api::errno::Errno;
 use linux_api::fcntl::DescriptorFlags;
 use linux_api::socket::Shutdown;
 use log::*;
-use nix::sys::socket::SockFlag;
+use nix::sys::socket::{MsgFlags, SockFlag};
 use shadow_shim_helper_rs::syscall_types::ForeignPtr;
 
 use crate::host::descriptor::descriptor_table::DescriptorHandle;
@@ -253,6 +253,13 @@ impl SyscallHandler {
             Socket::sendmsg(socket, args, &mut mem, &net_ns, &mut *rng, cb_queue)
         });
 
+        if result == Err(Errno::EPIPE.into())
+            && !MsgFlags::from_bits_retain(flags).contains(MsgFlags::MSG_NOSIGNAL)
+            && Self::file_raises_sigpipe(file.inner_file())
+        {
+            Self::raise_sigpipe(ctx.objs);
+        }
+
         // if the syscall will block, keep the file open until the syscall restarts
         if let Some(err) = result.as_mut().err()
             && let Some(cond) = err.blocked_condition()
@@ -323,6 +330,13 @@ impl SyscallHandler {
         let mut result = CallbackQueue::queue_and_run_with_legacy(|cb_queue| {
             Socket::sendmsg(socket, args, &mut mem, &net_ns, &mut *rng, cb_queue)
         });
+
+        if result == Err(Errno::EPIPE.into())
+            && !MsgFlags::from_bits_retain(flags).contains(MsgFlags::MSG_NOSIGNAL)
+            && Self::file_raises_sigpipe(file.inner_file())
+        {
+            Self::raise_sigpipe(ctx.objs);
+        }
 
         // if the syscall will block, keep the file open until the syscall restarts
         if let Some(err) = result.as_mut().err()

@@ -119,6 +119,10 @@ impl UnixSocket {
         linux_api::socket::AddressFamily::AF_UNIX
     }
 
+    pub fn socket_type(&self) -> UnixSocketType {
+        self.common.socket_type
+    }
+
     fn recv_buffer(&self) -> &Arc<AtomicRefCell<SharedBuf>> {
         &self.common.recv_buffer
     }
@@ -2116,11 +2120,7 @@ impl UnixSocketCommon {
         mem: &mut MemoryManager,
         cb_queue: &mut CallbackQueue,
     ) -> Result<usize, SyscallError> {
-        // MSG_NOSIGNAL is currently a no-op, since we haven't implemented the behavior
-        // it's meant to disable.
-        // TODO: Once we've implemented generating a SIGPIPE when the peer on a
-        // stream-oriented socket has closed the connection, MSG_NOSIGNAL should
-        // disable it.
+        // MSG_NOSIGNAL is checked by the syscall handler, which is where SIGPIPE is raised.
         // Ignore the MSG_TRUNC flag since it doesn't do anything when sending.
         let supported_flags = MsgFlags::MSG_DONTWAIT | MsgFlags::MSG_NOSIGNAL | MsgFlags::MSG_TRUNC;
 

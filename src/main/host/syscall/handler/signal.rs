@@ -6,6 +6,10 @@ use linux_api::signal::{
 use shadow_shim_helper_rs::explicit_drop::{ExplicitDrop, ExplicitDropper};
 use shadow_shim_helper_rs::syscall_types::ForeignPtr;
 
+use crate::host::descriptor::File;
+use crate::host::descriptor::socket::Socket;
+use crate::host::descriptor::socket::inet::InetSocket;
+use crate::host::descriptor::socket::unix::UnixSocketType;
 use crate::host::process::Process;
 use crate::host::syscall::handler::{SyscallContext, SyscallHandler, ThreadContext};
 use crate::host::thread::Thread;
@@ -170,6 +174,15 @@ impl SyscallHandler {
             return Err(Errno::ENOTSUP);
         }
 
+        let siginfo = siginfo_t::new_for_tkill(signal, objs.process.id().into(), 0);
+        Self::signal_thread_with_info(objs, target_thread, &siginfo);
+        Ok(())
+    }
+
+    /// Send the signal described by `siginfo` to `target_thread` from the thread in `objs`.
+    fn signal_thread_with_info(objs: &ThreadContext, target_thread: &Thread, siginfo: &siginfo_t) {
+        let signal = siginfo.signal().unwrap();
+
         // need to scope the shmem lock since `wakeup_for_signal` below takes its own shmem lock
         let mut cond = {
             let shmem_lock = &*objs.host.shim_shmem_lock_borrow().unwrap();
@@ -198,42 +211,36 @@ impl SyscallHandler {
 
             if signal_is_ignored {
                 // don't deliver an ignored signal
-                return Ok(());
+                return;
             }
 
             if thread_protected.pending_signals.has(signal) {
                 // Signal is already pending. From signal(7): In the case where a standard signal is
                 // already pending, the siginfo_t structure (see sigaction(2)) associated with that
                 // signal is not overwritten on arrival of subsequent instances of the same signal.
-                return Ok(());
+                return;
             }
 
             thread_protected.pending_signals.add(signal);
+            thread_protected.set_pending_standard_siginfo(signal, siginfo);
 
-            let sender_pid = objs.process.id();
-            let sender_tid = objs.thread.id();
-
-            let siginfo = siginfo_t::new_for_tkill(signal, sender_pid.into(), 0);
-
-            thread_protected.set_pending_standard_siginfo(signal, &siginfo);
-
-            if sender_tid == target_thread.id() {
+            if objs.thread.id() == target_thread.id() {
                 // Target is the current thread. It'll be handled synchronously when the current
                 // syscall returns (if it's unblocked).
-                return Ok(());
+                return;
             }
 
             if thread_protected.blocked_signals.has(signal) {
                 // Target thread has the signal blocked. We'll leave it pending, but no need to
                 // schedule an event to process the signal. It'll get processed synchronously when
                 // the thread executes a syscall that would unblock the signal.
-                return Ok(());
+                return;
             }
 
             let Some(cond) = target_thread.syscall_condition_mut() else {
                 // We may be able to get here if a thread is signalled before it runs for the first
                 // time. Just return; the signal will be delivered when the thread runs.
-                return Ok(());
+                return;
             };
 
             cond
@@ -244,8 +251,24 @@ impl SyscallHandler {
         // it won't be scheduled if the signal is blocked, but we previously checked if the signal
         // was blocked above
         assert!(was_scheduled);
+    }
 
-        Ok(())
+    /// Whether Linux raises SIGPIPE when a write to `file` fails with `EPIPE`.
+    pub(super) fn file_raises_sigpipe(file: &File) -> bool {
+        match file {
+            File::Pipe(_) => true,
+            File::Socket(Socket::Inet(InetSocket::Tcp(_) | InetSocket::LegacyTcp(_))) => true,
+            File::Socket(Socket::Unix(socket)) => {
+                socket.borrow().socket_type() == UnixSocketType::Stream
+            }
+            _ => false,
+        }
+    }
+
+    /// Raise SIGPIPE on the thread in `objs`, like Linux does for a write that fails with `EPIPE`.
+    pub(super) fn raise_sigpipe(objs: &ThreadContext) {
+        let siginfo = siginfo_t::new_for_kill(Signal::SIGPIPE, objs.process.id().into(), 0);
+        Self::signal_thread_with_info(objs, objs.thread, &siginfo);
     }
 
     log_syscall!(

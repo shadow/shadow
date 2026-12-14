@@ -1,13 +1,16 @@
 use std::arch::asm;
 use std::error::Error;
+use std::io::IoSlice;
 use std::os::unix::io::RawFd;
 use std::sync::Arc;
 use std::sync::mpsc::channel;
 use std::time::Duration;
 
+use linux_api::fs::RwfFlags;
 use nix::errno::Errno;
 use nix::sys::signal;
 use nix::sys::signal::Signal;
+use nix::sys::socket::{self, AddressFamily, MsgFlags, SockFlag, SockType};
 use nix::unistd;
 use once_cell::sync::OnceCell;
 use rustix::thread::NanosleepRelativeResult;
@@ -1281,6 +1284,133 @@ fn test_validate_context() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+// The signal and signal code received by `signal_action`, if any.
+fn raised_signal_and_code() -> Option<(Signal, SignalCode)> {
+    let record = signal_channel().recv()?;
+    let code = match record.info.unwrap().si_code {
+        0 => SignalCode::SI_USER,
+        -6 => SignalCode::SI_TKILL,
+        code => panic!("Unexpected signal code {code}"),
+    };
+    Some((Signal::try_from(record.signal).unwrap(), code))
+}
+
+// Test that writes failing with EPIPE raise SIGPIPE for pipes and stream sockets, unless
+// MSG_NOSIGNAL or RWF_NOSIGNAL is set.
+fn test_sigpipe() -> Result<(), Box<dyn Error>> {
+    let set_sigpipe_handler = |handler| unsafe {
+        signal::sigaction(
+            Signal::SIGPIPE,
+            &signal::SigAction::new(handler, signal::SaFlags::empty(), signal::SigSet::empty()),
+        )
+        .unwrap()
+    };
+    set_sigpipe_handler(signal::SigHandler::SigAction(signal_action));
+
+    let sigpipe = Some((Signal::SIGPIPE, SignalCode::SI_USER));
+
+    // Write one byte with pwritev2() and RWF_NOSIGNAL. Returns `None` if the kernel is too old to
+    // support the flag.
+    let pwritev2_nosignal = |fd: RawFd| {
+        let buf = [0u8];
+        let iov = libc::iovec {
+            iov_base: buf.as_ptr() as *mut _,
+            iov_len: buf.len(),
+        };
+        let rv = Errno::result(unsafe {
+            libc::pwritev2(fd, &iov, 1, -1, RwfFlags::RWF_NOSIGNAL.bits())
+        });
+        (running_in_shadow() || rv != Err(Errno::EOPNOTSUPP)).then_some(rv)
+    };
+
+    let (read_fd, write_fd) = unistd::pipe()?;
+    unistd::close(read_fd)?;
+
+    // Zero-byte writes succeed even with no readers.
+    assert_eq!(unistd::write(write_fd, &[]), Ok(0));
+    assert_eq!(nix::sys::uio::writev(write_fd, &[IoSlice::new(&[])]), Ok(0));
+    assert_eq!(raised_signal_and_code(), None);
+
+    assert_eq!(unistd::write(write_fd, &[0]), Err(Errno::EPIPE));
+    assert_eq!(raised_signal_and_code(), sigpipe);
+
+    if let Some(rv) = pwritev2_nosignal(write_fd) {
+        assert_eq!(rv, Err(Errno::EPIPE));
+        assert_eq!(raised_signal_and_code(), None);
+    }
+    unistd::close(write_fd)?;
+
+    for (sock_type, expected_signal) in [(SockType::Stream, sigpipe), (SockType::SeqPacket, None)] {
+        let (fd, peer) =
+            socket::socketpair(AddressFamily::Unix, sock_type, None, SockFlag::empty())?;
+        unistd::close(peer)?;
+
+        // An empty writev() returns 0 without reaching the socket, but an empty write() doesn't.
+        assert_eq!(nix::sys::uio::writev(fd, &[IoSlice::new(&[])]), Ok(0));
+        assert_eq!(raised_signal_and_code(), None);
+        assert_eq!(unistd::write(fd, &[]), Err(Errno::EPIPE));
+        assert_eq!(raised_signal_and_code(), expected_signal);
+
+        assert_eq!(unistd::write(fd, &[0]), Err(Errno::EPIPE));
+        assert_eq!(raised_signal_and_code(), expected_signal);
+
+        assert_eq!(socket::send(fd, &[0], MsgFlags::empty()), Err(Errno::EPIPE));
+        assert_eq!(raised_signal_and_code(), expected_signal);
+
+        assert_eq!(
+            socket::send(fd, &[0], MsgFlags::MSG_NOSIGNAL),
+            Err(Errno::EPIPE)
+        );
+        assert_eq!(raised_signal_and_code(), None);
+
+        if let Some(rv) = pwritev2_nosignal(fd) {
+            assert_eq!(rv, Err(Errno::EPIPE));
+            assert_eq!(raised_signal_and_code(), None);
+        }
+        unistd::close(fd)?;
+    }
+
+    // Sending on an unconnected TCP socket returns EPIPE.
+    let tcp = socket::socket(
+        AddressFamily::Inet,
+        SockType::Stream,
+        SockFlag::empty(),
+        None,
+    )?;
+    assert_eq!(
+        socket::send(tcp, &[0], MsgFlags::empty()),
+        Err(Errno::EPIPE)
+    );
+    assert_eq!(raised_signal_and_code(), sigpipe);
+    assert_eq!(
+        socket::send(tcp, &[0], MsgFlags::MSG_NOSIGNAL),
+        Err(Errno::EPIPE)
+    );
+    assert_eq!(raised_signal_and_code(), None);
+    unistd::close(tcp)?;
+
+    // UDP returns EPIPE after shutdown, but doesn't raise SIGPIPE.
+    let udp = socket::socket(
+        AddressFamily::Inet,
+        SockType::Datagram,
+        SockFlag::empty(),
+        None,
+    )?;
+    socket::connect(udp, &socket::SockaddrIn::new(127, 0, 0, 1, 9))?;
+    socket::shutdown(udp, socket::Shutdown::Write)?;
+    assert_eq!(
+        socket::send(udp, &[0], MsgFlags::empty()),
+        Err(Errno::EPIPE)
+    );
+    assert_eq!(raised_signal_and_code(), None);
+    unistd::close(udp)?;
+
+    // Restore the Rust runtime's default.
+    set_sigpipe_handler(signal::SigHandler::SigIgn);
+
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     // should we restrict the tests we run?
     let filter_shadow_passing = std::env::args().any(|x| x == "--shadow-passing");
@@ -1411,7 +1541,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             test_hardware_error_signals,
             all_envs.clone(),
         ),
-        ShadowTest::new("validate context", test_validate_context, all_envs),
+        ShadowTest::new("validate context", test_validate_context, all_envs.clone()),
+        ShadowTest::new("sigpipe", test_sigpipe, all_envs),
     ];
 
     if filter_shadow_passing {

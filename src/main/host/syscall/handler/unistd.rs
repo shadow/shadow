@@ -422,7 +422,7 @@ impl SyscallHandler {
             base: buf_ptr,
             len: buf_size,
         };
-        Self::writev_helper(ctx, file, &[iov], offset, 0)
+        Self::write_iovecs(ctx, file, &[iov], offset, 0)
     }
 
     log_syscall!(
