@@ -2,6 +2,13 @@ use num_enum::{IntoPrimitive, TryFromPrimitive};
 
 use crate::{bindings, const_conversions};
 
+// bindgen can't evaluate the kernel's definitions of these, which use `sizeof(struct termios2)`.
+// They're literals since cbindgen doesn't export constants computed by a `const fn`.
+pub const LINUX_TCGETS2: u32 = 0x802C542A;
+pub const LINUX_TCSETS2: u32 = 0x402C542B;
+pub const LINUX_TCSETSW2: u32 = 0x402C542C;
+pub const LINUX_TCSETSF2: u32 = 0x402C542D;
+
 /// ioctl requests
 ///
 /// While the `ioctl` syscall takes the request as an `unsigned long`, which is
@@ -51,6 +58,10 @@ pub enum IoctlRequest {
     TIOCSBRK = bindings::LINUX_TIOCSBRK,
     TIOCCBRK = bindings::LINUX_TIOCCBRK,
     TIOCGSID = bindings::LINUX_TIOCGSID,
+    TCGETS2 = LINUX_TCGETS2,
+    TCSETS2 = LINUX_TCSETS2,
+    TCSETSW2 = LINUX_TCSETSW2,
+    TCSETSF2 = LINUX_TCSETSF2,
     TIOCGRS485 = bindings::LINUX_TIOCGRS485,
     TIOCSRS485 = bindings::LINUX_TIOCSRS485,
     TCGETX = bindings::LINUX_TCGETX,
@@ -173,4 +184,37 @@ impl IoctlRequest {
         Self::SIOCGIFINDEX,
         const_conversions::u64_from_u32(bindings::LINUX_SIOGIFINDEX),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use linux_raw_sys::general::termios2;
+
+    use super::*;
+
+    const fn ioc(dir: u32, ty: u8, nr: u32, size: usize) -> u32 {
+        (dir << bindings::LINUX__IOC_DIRSHIFT)
+            | ((ty as u32) << bindings::LINUX__IOC_TYPESHIFT)
+            | (nr << bindings::LINUX__IOC_NRSHIFT)
+            | ((size as u32) << bindings::LINUX__IOC_SIZESHIFT)
+    }
+
+    /// The kernel's `_IOR` macro.
+    const fn ior<T>(ty: u8, nr: u32) -> u32 {
+        ioc(bindings::LINUX__IOC_READ, ty, nr, size_of::<T>())
+    }
+
+    /// The kernel's `_IOW` macro.
+    const fn iow<T>(ty: u8, nr: u32) -> u32 {
+        ioc(bindings::LINUX__IOC_WRITE, ty, nr, size_of::<T>())
+    }
+
+    // Definitions from the kernel's `include/uapi/asm-generic/ioctls.h`.
+    #[test]
+    fn test_termios2_constants() {
+        assert_eq!(LINUX_TCGETS2, ior::<termios2>(b'T', 0x2A));
+        assert_eq!(LINUX_TCSETS2, iow::<termios2>(b'T', 0x2B));
+        assert_eq!(LINUX_TCSETSW2, iow::<termios2>(b'T', 0x2C));
+        assert_eq!(LINUX_TCSETSF2, iow::<termios2>(b'T', 0x2D));
+    }
 }
