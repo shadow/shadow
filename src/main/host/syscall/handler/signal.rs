@@ -184,7 +184,7 @@ impl SyscallHandler {
         let signal = siginfo.signal().unwrap();
 
         // need to scope the shmem lock since `wakeup_for_signal` below takes its own shmem lock
-        let mut cond = {
+        let mut cond_ref_mut = {
             let shmem_lock = &*objs.host.shim_shmem_lock_borrow().unwrap();
 
             let target_process = objs
@@ -237,15 +237,17 @@ impl SyscallHandler {
                 return;
             }
 
-            let Some(cond) = target_thread.syscall_condition_mut() else {
+            let cond_ref_mut = target_thread.syscall_condition_borrow_mut();
+            if cond_ref_mut.as_ref().is_none() {
                 // We may be able to get here if a thread is signalled before it runs for the first
                 // time. Just return; the signal will be delivered when the thread runs.
                 return;
             };
 
-            cond
+            cond_ref_mut
         };
-
+        
+        let cond = cond_ref_mut.as_mut().unwrap();
         let was_scheduled = cond.wakeup_for_signal(objs.host, signal);
 
         // it won't be scheduled if the signal is blocked, but we previously checked if the signal

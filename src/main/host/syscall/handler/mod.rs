@@ -640,7 +640,9 @@ impl SyscallHandler {
         // will be `None` if the syscall condition doesn't exist or there's no timeout
         let timeout = Worker::with_active_thread(|t| {
             assert_eq!(t.id(), self.thread_id);
-            t.syscall_condition().and_then(|x| x.timeout())
+            t.syscall_condition_borrow()
+                .as_ref()
+                .and_then(|x| x.timeout())
         })
         .unwrap();
 

@@ -289,13 +289,17 @@ impl SyscallHandler {
         }
 
         // Condition will exist after a wakeup.
-        let Some(cond) = ctx.objs.thread.syscall_condition() else {
-            // Didn't sleep yet; block the thread now.
-            return Err(SyscallError::new_blocked_until(abs_wakeup_time, false));
-        };
+        let expected_wakeup_time = {
+            let cond_ref = ctx.objs.thread.syscall_condition_borrow();
 
-        // Woke up from sleep. We must have set a timeout to sleep.
-        let expected_wakeup_time = cond.timeout().unwrap();
+            let Some(cond) = cond_ref.as_ref() else {
+                // Didn't sleep yet; block the thread now.
+                return Err(SyscallError::new_blocked_until(abs_wakeup_time, false));
+            };
+
+            // Woke up from sleep. We must have set a timeout to sleep.
+            cond.timeout().unwrap()
+        };
 
         if expected_wakeup_time <= now {
             // Successful sleep and wakeup!

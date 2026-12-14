@@ -15,7 +15,6 @@ use shadow_shim_helper_rs::rootedcell::rc::RootedRc;
 use shadow_shim_helper_rs::rootedcell::refcell::RootedRefCell;
 use shadow_shim_helper_rs::shim_shmem::{HostShmemProtected, ThreadShmem};
 use shadow_shim_helper_rs::syscall_types::{ForeignPtr, SyscallReg};
-use shadow_shim_helper_rs::util::SendPointer;
 use shadow_shmem::allocator::{ShMemBlock, shmalloc};
 
 use super::context::ProcessContext;
@@ -25,7 +24,7 @@ use super::managed_thread::{self, ManagedThread};
 use super::process::{Process, ProcessId};
 use crate::cshadow as c;
 use crate::host::descriptor::DropPosixRecordLocks;
-use crate::host::syscall::condition::{SyscallConditionRef, SyscallConditionRefMut};
+use crate::host::syscall::condition::SyscallCondition;
 use crate::host::syscall::handler::SyscallHandler;
 use crate::utility::callback_queue::CallbackQueue;
 use crate::utility::{IsSend, ObjectCounter, syscall};
@@ -62,9 +61,9 @@ pub struct Thread {
     // any RootedRc members we could get rid of the requirement to explicitly
     // drop Thread.
     desc_table: Option<RootedRc<RootedRefCell<DescriptorTable>>>,
-    // TODO: convert to SyscallCondition (Rust wrapper for c::SysCallCondition).
-    // Non-trivial because SyscallCondition is currently not `Send`.
-    cond: Cell<SendPointer<c::SysCallCondition>>,
+    /// If we're currently blocking a syscall, this holds the condition that
+    /// will cause it to become unblocked.
+    cond: RefCell<Option<SyscallCondition>>,
     /// The native, managed thread
     mthread: RefCell<ManagedThread>,
     _counter: ObjectCounter,
@@ -169,11 +168,7 @@ impl Thread {
             ));
         }
 
-        if let Some(c) = unsafe { self.cond.get_mut().ptr().as_mut() } {
-            unsafe { c::syscallcondition_cancel(c) };
-            unsafe { c::syscallcondition_unref(c) };
-        }
-        self.cond = Cell::new(unsafe { SendPointer::new(std::ptr::null_mut()) });
+        *self.cond.get_mut() = None;
 
         self.id = new_tid;
     }
@@ -254,40 +249,20 @@ impl Thread {
         self.id == self.process_id.into()
     }
 
-    pub fn syscall_condition(&self) -> Option<SyscallConditionRef<'_>> {
-        // We check the for null explicitly here instead of using `as_mut` to
-        // construct and match an `Option<&mut c::SysCallCondition>`, since it's
-        // difficult to ensure we're not breaking any Rust aliasing rules when
-        // constructing a mutable reference.
-        let c = self.cond.get().ptr();
-        if c.is_null() {
-            None
-        } else {
-            Some(unsafe { SyscallConditionRef::borrow_from_c(c) })
-        }
+    pub fn syscall_condition_borrow<'a>(
+        &'a self,
+    ) -> impl Deref<Target = Option<SyscallCondition>> + 'a {
+        self.cond.borrow()
     }
 
-    pub fn syscall_condition_mut(&self) -> Option<SyscallConditionRefMut<'_>> {
-        // We can't safely use `as_mut` here, since that would construct a mutable reference,
-        // and we can't prove no other reference exists.
-        let c = self.cond.get().ptr();
-        if c.is_null() {
-            None
-        } else {
-            Some(unsafe { SyscallConditionRefMut::borrow_from_c(c) })
-        }
+    pub fn syscall_condition_borrow_mut<'a>(
+        &'a self,
+    ) -> impl DerefMut<Target = Option<SyscallCondition>> + 'a {
+        self.cond.borrow_mut()
     }
 
     pub fn cleanup_syscall_condition(&self) {
-        if let Some(c) = unsafe {
-            self.cond
-                .replace(SendPointer::new(std::ptr::null_mut()))
-                .ptr()
-                .as_mut()
-        } {
-            unsafe { c::syscallcondition_cancel(c) };
-            unsafe { c::syscallcondition_unref(c) };
-        }
+        *self.cond.borrow_mut() = None;
     }
 
     pub fn descriptor_table(&self) -> &RootedRc<RootedRefCell<DescriptorTable>> {
@@ -484,7 +459,7 @@ impl Thread {
                 host.root(),
                 SyscallHandler::new(host.id(), pid, tid, host.params.use_syscall_counters),
             ),
-            cond: Cell::new(unsafe { SendPointer::new(std::ptr::null_mut()) }),
+            cond: RefCell::new(None),
             id: tid,
             host_id: host.id(),
             process_id: pid,
@@ -519,8 +494,8 @@ impl Thread {
     pub fn resume(&self, ctx: &ProcessContext) -> ResumeResult {
         // Ensure the condition isn't triggered again, but don't clear it yet.
         // Syscall handler can still access.
-        if let Some(c) = unsafe { self.cond.get().ptr().as_mut() } {
-            unsafe { c::syscallcondition_cancel(c) };
+        if let Some(cond) = self.cond.borrow().as_ref() {
+            cond.cancel();
         }
 
         let mut syscall_handler = self.syscallhandler.borrow_mut(ctx.host.root());
@@ -531,22 +506,14 @@ impl Thread {
             .resume(&ctx.with_thread(self), &mut syscall_handler);
 
         // Now we're done with old condition.
-        if let Some(c) = unsafe {
-            self.cond
-                .replace(SendPointer::new(std::ptr::null_mut()))
-                .ptr()
-                .as_mut()
-        } {
-            unsafe { c::syscallcondition_unref(c) };
-        }
+        *self.cond.borrow_mut() = None;
 
         match res {
             managed_thread::ResumeResult::Blocked(cond) => {
                 // Wait on new condition.
-                let cond = cond.into_inner();
-                self.cond.set(unsafe { SendPointer::new(cond) });
-                if let Some(cond) = unsafe { cond.as_mut() } {
-                    unsafe { c::syscallcondition_waitNonblock(cond, ctx.host, ctx.process, self) }
+                *self.cond.borrow_mut() = Some(cond);
+                if let Some(cond) = self.cond.borrow().as_ref() {
+                    cond.wait(ctx.host, ctx.process, self);
                 }
                 ResumeResult::Blocked
             }
@@ -600,15 +567,6 @@ impl Thread {
                 .pending_signals;
 
         !(pending_signals & unblocked_signals).is_empty()
-    }
-}
-
-impl Drop for Thread {
-    fn drop(&mut self) {
-        if let Some(c) = unsafe { self.cond.get_mut().ptr().as_mut() } {
-            unsafe { c::syscallcondition_cancel(c) };
-            unsafe { c::syscallcondition_unref(c) };
-        }
     }
 }
 

@@ -447,7 +447,8 @@ impl RunnableProcess {
                     continue;
                 }
             }
-            let Some(mut cond) = thread.syscall_condition_mut() else {
+            let mut cond_ref_mut = thread.syscall_condition_borrow_mut();
+            let Some(cond) = cond_ref_mut.as_mut() else {
                 // Defensively handle this gracefully, but it probably shouldn't happen.
                 // The only thread in the process not blocked on a syscall should be
                 // the current-running thread (if any), but the caller should have

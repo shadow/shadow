@@ -383,7 +383,7 @@ impl SyscallHandler {
 
         // Return immediately if we were already blocked for a while and still have no events.
         // Condition will only exist after a wakeup.
-        if let Some(cond) = ctx.objs.thread.syscall_condition()
+        if let Some(cond) = ctx.objs.thread.syscall_condition_borrow().as_ref()
             && let Some(abs_timeout) = cond.timeout()
             && Worker::current_time().unwrap() >= abs_timeout
         {

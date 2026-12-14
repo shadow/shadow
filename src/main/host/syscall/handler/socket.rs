@@ -206,7 +206,8 @@ impl SyscallHandler {
         let file = ctx
             .objs
             .thread
-            .syscall_condition()
+            .syscall_condition_borrow()
+            .as_ref()
             // if this was for a C descriptor, then there won't be an active file object
             .and_then(|x| x.active_file().cloned());
 
@@ -289,7 +290,8 @@ impl SyscallHandler {
         let file = ctx
             .objs
             .thread
-            .syscall_condition()
+            .syscall_condition_borrow()
+            .as_ref()
             // if this was for a C descriptor, then there won't be an active file object
             .and_then(|x| x.active_file().cloned());
 
@@ -373,7 +375,8 @@ impl SyscallHandler {
         let file = ctx
             .objs
             .thread
-            .syscall_condition()
+            .syscall_condition_borrow()
+            .as_ref()
             // if this was for a C descriptor, then there won't be an active file object
             .and_then(|x| x.active_file().cloned());
 
@@ -453,7 +456,8 @@ impl SyscallHandler {
         let file = ctx
             .objs
             .thread
-            .syscall_condition()
+            .syscall_condition_borrow()
+            .as_ref()
             // if this was for a C descriptor, then there won't be an active file object
             .and_then(|x| x.active_file().cloned());
 
@@ -667,7 +671,8 @@ impl SyscallHandler {
         let file = ctx
             .objs
             .thread
-            .syscall_condition()
+            .syscall_condition_borrow()
+            .as_ref()
             // if this was for a C descriptor, then there won't be an active file object
             .and_then(|x| x.active_file().cloned());
 
@@ -717,7 +722,8 @@ impl SyscallHandler {
         let file = ctx
             .objs
             .thread
-            .syscall_condition()
+            .syscall_condition_borrow()
+            .as_ref()
             // if this was for a C descriptor, then there won't be an active file object
             .and_then(|x| x.active_file().cloned());
 
@@ -845,7 +851,8 @@ impl SyscallHandler {
         let file = ctx
             .objs
             .thread
-            .syscall_condition()
+            .syscall_condition_borrow()
+            .as_ref()
             // if this was for a C descriptor, then there won't be an active file object
             .and_then(|x| x.active_file().cloned());
 
