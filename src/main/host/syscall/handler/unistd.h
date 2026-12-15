@@ -13,6 +13,8 @@ SYSCALL_HANDLER(pwrite64);
 SYSCALL_HANDLER(read);
 SYSCALL_HANDLER(write);
 
+size_t _syscallhandler_maxRwCount(void);
+
 SyscallReturn _syscallhandler_readHelper(SyscallHandler* sys, int fd, UntypedForeignPtr bufPtr,
                                          size_t bufSize, off_t offset, bool doPread);
 

@@ -7,6 +7,7 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <limits.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 
@@ -51,22 +52,34 @@ static int _syscallhandler_validateVecParams(SyscallHandler* sys, int fd, Untype
 
     /* Get the vector of pointers. */
     struct iovec* iov = malloc(iovlen * sizeof(*iov));
+    if (!iov) {
+        return -ENOMEM;
+    }
     if (process_readPtr(rustsyscallhandler_getProcess(sys), iov, iovPtr, iovlen * sizeof(*iov)) != 0) {
         warning("Got unreadable pointer [%p..+%zu]", (void*)iovPtr.val, iovlen * sizeof(*iov));
         free(iov);
         return -EFAULT;
     }
 
-    /* Check that all of the buf pointers are valid. */
+    /* Linux limits the total length of the vector to MAX_RW_COUNT. */
+    size_t remaining = _syscallhandler_maxRwCount();
     for (unsigned long i = 0; i < iovlen; i++) {
         UntypedForeignPtr bufPtr = (UntypedForeignPtr){.val = (uint64_t)iov[i].iov_base};
         size_t bufSize = iov[i].iov_len;
+
+        if (bufSize > SSIZE_MAX) {
+            free(iov);
+            return -EINVAL;
+        }
 
         if (!bufPtr.val && bufSize != 0) {
             debug("Invalid NULL pointer in iovec[%ld]", i);
             free(iov);
             return -EFAULT;
         }
+
+        iov[i].iov_len = MIN(bufSize, remaining);
+        remaining -= iov[i].iov_len;
     }
 
     if (desc_out) {

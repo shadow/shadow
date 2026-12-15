@@ -227,7 +227,6 @@ fn run_bindgen(build_common: &ShadowBuildCommon) {
         .allowlist_var("CONFIG_HEADER_SIZE_TCP")
         .allowlist_var("CONFIG_PIPE_BUFFER_SIZE")
         .allowlist_var("CONFIG_MTU")
-        .allowlist_var("SYSCALL_IO_BUFSIZE")
         .allowlist_var("SHADOW_SOMAXCONN")
         .allowlist_var("TCP_CONG_RENO_NAME")
         .allowlist_var("SHADOW_FLAG_MASK")
