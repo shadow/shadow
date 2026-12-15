@@ -64,18 +64,11 @@ static int _syscallhandler_validateVecParams(SyscallHandler* sys, int fd, Untype
     /* Linux limits the total length of the vector to MAX_RW_COUNT. */
     size_t remaining = _syscallhandler_maxRwCount();
     for (unsigned long i = 0; i < iovlen; i++) {
-        UntypedForeignPtr bufPtr = (UntypedForeignPtr){.val = (uint64_t)iov[i].iov_base};
         size_t bufSize = iov[i].iov_len;
 
         if (bufSize > SSIZE_MAX) {
             free(iov);
             return -EINVAL;
-        }
-
-        if (!bufPtr.val && bufSize != 0) {
-            debug("Invalid NULL pointer in iovec[%ld]", i);
-            free(iov);
-            return -EFAULT;
         }
 
         iov[i].iov_len = MIN(bufSize, remaining);
@@ -129,12 +122,7 @@ static SyscallReturn _syscallhandler_readvHelper(SyscallHandler* sys, int fd,
     LegacyFileType dType = legacyfile_getType(desc);
 
     ssize_t result = 0;
-
-    /* Now we can perform the read operations. */
-
-    /* For non-files, we only read one buffer at a time to avoid
-     * unnecessary data transfer between the plugin and Shadow. */
-    size_t totalBytesWritten = 0;
+    size_t totalBytesTransferred = 0;
 
     for (unsigned long i = 0; i < iovlen; i++) {
         UntypedForeignPtr bufPtr = (UntypedForeignPtr){.val = (uint64_t)iov[i].iov_base};
@@ -144,13 +132,17 @@ static SyscallReturn _syscallhandler_readvHelper(SyscallHandler* sys, int fd,
             /* Nothing to do if the buffer is empty. */
             continue;
         }
+        if (!bufPtr.val) {
+            result = -EFAULT;
+            break;
+        }
 
         switch (dType) {
             case DT_FILE: {
                 off_t thisOffset = offset;
 
                 if (doPreadv) {
-                    thisOffset += totalBytesWritten;
+                    thisOffset += totalBytesTransferred;
                 }
 
                 SyscallReturn scr =
@@ -184,13 +176,14 @@ static SyscallReturn _syscallhandler_readvHelper(SyscallHandler* sys, int fd,
         }
 
         if (result > 0) {
-            totalBytesWritten += (size_t)result;
-        } else {
+            totalBytesTransferred += (size_t)result;
+        }
+        if (result < (ssize_t)bufSize) {
             break;
         }
     }
-    if (result >= 0 || (result == -EWOULDBLOCK && totalBytesWritten > 0)) {
-        result = totalBytesWritten;
+    if (totalBytesTransferred > 0) {
+        result = totalBytesTransferred;
     }
 
     free(iov);
@@ -253,12 +246,7 @@ static SyscallReturn _syscallhandler_writevHelper(SyscallHandler* sys, int fd,
     LegacyFileType dType = legacyfile_getType(desc);
 
     ssize_t result = 0;
-
-    /* Now we can perform the write operations. */
-
-    /* For non-files, we only read one buffer at a time to avoid
-     * unnecessary data transfer between the plugin and Shadow. */
-    size_t totalBytesWritten = 0;
+    size_t totalBytesTransferred = 0;
 
     for (unsigned long i = 0; i < iovlen; i++) {
         UntypedForeignPtr bufPtr = (UntypedForeignPtr){.val = (uint64_t)iov[i].iov_base};
@@ -268,13 +256,17 @@ static SyscallReturn _syscallhandler_writevHelper(SyscallHandler* sys, int fd,
             /* Nothing to do if the buffer is empty. */
             continue;
         }
+        if (!bufPtr.val) {
+            result = -EFAULT;
+            break;
+        }
 
         switch (dType) {
             case DT_FILE: {
                 off_t thisOffset = offset;
 
                 if (doPwritev) {
-                    thisOffset += totalBytesWritten;
+                    thisOffset += totalBytesTransferred;
                 }
 
                 SyscallReturn scr =
@@ -308,13 +300,14 @@ static SyscallReturn _syscallhandler_writevHelper(SyscallHandler* sys, int fd,
         }
 
         if (result > 0) {
-            totalBytesWritten += (size_t)result;
-        } else {
+            totalBytesTransferred += (size_t)result;
+        }
+        if (result < (ssize_t)bufSize) {
             break;
         }
     }
-    if (result >= 0 || (result == -EWOULDBLOCK && totalBytesWritten > 0)) {
-        result = totalBytesWritten;
+    if (totalBytesTransferred > 0) {
+        result = totalBytesTransferred;
     }
 
     free(iov);

@@ -3,7 +3,7 @@
  * See LICENSE for licensing information
  */
 
-use std::io::{IoSlice, Seek, SeekFrom, Write};
+use std::io::{IoSlice, IoSliceMut, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, RawFd};
 
 const FILE_IO_SIZE: usize = 12 * 1024 * 1024;
@@ -139,6 +139,57 @@ fn test_writev_limit() -> std::io::Result<()> {
     Ok(())
 }
 
+// A regular file at EOF would hide an extra read. Use a packet-mode FIFO
+// so that advancing to the second iovec would consume the next packet.
+fn test_readv_short_entry() -> anyhow::Result<()> {
+    use nix::fcntl::{FcntlArg, OFlag, fcntl};
+    use nix::sys::stat::Mode;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("fifo");
+    nix::unistd::mkfifoat(None, &path, Mode::S_IRWXU)?;
+    let mut fifo = std::fs::File::options().read(true).write(true).open(path)?;
+    // O_DIRECT enables packet mode on a FIFO. O_NONBLOCK keeps a failed
+    // check for the second packet from hanging the test.
+    fcntl(
+        fifo.as_raw_fd(),
+        FcntlArg::F_SETFL(OFlag::O_DIRECT | OFlag::O_NONBLOCK),
+    )?;
+    fifo.write_all(b"a")?;
+    fifo.write_all(b"b")?;
+
+    let mut first = [SENTINEL; 2];
+    let mut second = [SENTINEL; 1];
+    let mut iovs = [IoSliceMut::new(&mut first), IoSliceMut::new(&mut second)];
+    assert_eq!(fifo.read_vectored(&mut iovs)?, 1);
+    assert_eq!(first, [b'a', SENTINEL]);
+    assert_eq!(second, [SENTINEL]);
+    fifo.read_exact(&mut second)?;
+    assert_eq!(second, [b'b']);
+    Ok(())
+}
+
+// Shadow used to reject the entire vector up front. Linux writes the first
+// entry and returns its byte count when accessing the second entry fails.
+fn test_writev_partial_fault() -> std::io::Result<()> {
+    let file = tempfile::tempfile()?;
+    let data = [0x5au8; 8192];
+    let iovs = [
+        libc::iovec {
+            iov_base: data.as_ptr().cast_mut().cast(),
+            iov_len: data.len(),
+        },
+        libc::iovec {
+            iov_base: std::ptr::null_mut(),
+            iov_len: 1,
+        },
+    ];
+    let written = unsafe { libc::writev(file.as_raw_fd(), iovs.as_ptr(), 2) };
+    assert_eq!(written, data.len() as isize);
+    assert_eq!(file.metadata()?.len(), data.len() as u64);
+    Ok(())
+}
+
 // The handlers still allocate a temporary buffer for a zero-byte request.
 // A null pointer is valid here because the syscall never accesses it.
 fn test_zero_length_io() -> std::io::Result<()> {
@@ -167,5 +218,7 @@ fn main() -> anyhow::Result<()> {
         test_large_file_io(method)?;
     }
     test_writev_limit()?;
+    test_readv_short_entry()?;
+    test_writev_partial_fault()?;
     Ok(())
 }
