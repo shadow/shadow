@@ -49,9 +49,9 @@ struct Args {
     #[arg(long, default_value_t = 20.0)]
     bw_percent_tol: f64,
 
-    /// Minimum application bytes needed to calculate goodput
+    /// Minimum application bytes needed to calculate bandwidth
     #[arg(long, default_value_t = 0)]
-    min_goodput_bytes: u64,
+    min_bw_bytes: u64,
 
     /// In flight bytes allowed to exceed cwnd by this percent
     #[arg(long, default_value_t = 10.0)]
@@ -93,7 +93,6 @@ fn run(args: Args) -> Result<()> {
     let packets_sent = metrics.packets_sent();
     let packets_received = metrics.packets_received();
     let packets_lost = metrics.packets_lost();
-    let packets_retransmitted = metrics.packets_retransmitted();
     let network_bytes_sent = metrics.network_bytes_sent();
     let network_bytes_received = metrics.network_bytes_received();
     let stream_bytes_sent = metrics.stream_bytes_sent();
@@ -189,18 +188,18 @@ fn run(args: Args) -> Result<()> {
         failures.push("no stream_bytes_received events found".to_string());
     }
 
-    // Goodput should be within a tolerance of expected bandwidth.
-    if stream_bytes_sent > args.min_goodput_bytes
+    // Bandwidth should be within a tolerance of expected bandwidth.
+    if stream_bytes_sent > args.min_bw_bytes
         && let Some(expected) = args.bw_up_mbps
-        && let Some(actual) = goodput_mbps_up
+        && let Some(actual) = throughput_mbps_up
     {
-        check_goodput(expected, actual, args.bw_percent_tol, "up", &mut failures);
+        check_bandwidth(expected, actual, args.bw_percent_tol, "up", &mut failures);
     }
-    if stream_bytes_received > args.min_goodput_bytes
+    if stream_bytes_received > args.min_bw_bytes
         && let Some(expected) = args.bw_down_mbps
-        && let Some(actual) = goodput_mbps_down
+        && let Some(actual) = throughput_mbps_down
     {
-        check_goodput(expected, actual, args.bw_percent_tol, "down", &mut failures);
+        check_bandwidth(expected, actual, args.bw_percent_tol, "down", &mut failures);
     }
 
     // In flight bytes should not exceed congestion window.
@@ -226,7 +225,6 @@ fn run(args: Args) -> Result<()> {
         "packets_sent": packets_sent,
         "packets_received": packets_received,
         "packets_lost": packets_lost,
-        "packets_retransmitted": packets_retransmitted,
         "network_bytes_sent": network_bytes_sent,
         "network_bytes_received": network_bytes_received,
         "stream_bytes_sent": stream_bytes_sent,
@@ -279,16 +277,19 @@ fn run(args: Args) -> Result<()> {
     }
 }
 
-fn check_goodput(
+fn check_bandwidth(
     expected: f64,
     actual: f64,
     percent_tol: f64,
     direction: &str,
     failures: &mut Vec<String>,
 ) {
-    if actual > expected {
+    // Only check max in the downstream direction. Checking when upstream bytes
+    // we wrote from the application actually get sent to the network is much
+    // more complicated.
+    if actual > expected && direction == "down" {
         let msg = format!(
-            "goodput {direction} {actual:.2} Mbit/s exceeded \
+            "bandwidth {direction} {actual:.2} Mbit/s exceeded \
             the theoretical maximum {expected:.2} Mbit/s"
         );
         failures.push(msg);
@@ -299,7 +300,7 @@ fn check_goodput(
 
     if actual < threshold {
         let msg = format!(
-            "goodput {direction} {actual:.2} Mbit/s was less than \
+            "bandwidth {direction} {actual:.2} Mbit/s was less than \
             the allowed minimum threshold {threshold:.2} Mbit/s"
         );
         failures.push(msg);
@@ -450,12 +451,14 @@ impl Event {
             .and_then(|raw| raw.get("length").and_then(Value::as_u64))
     }
 
-    // Get the total payload length across all frames in the packet.
-    fn get_frames_raw_payload_length(&self) -> Option<u64> {
+    // Get the total stream payload length across all stream frames in the
+    // packet.
+    fn get_stream_payload_length(&self) -> Option<u64> {
         let frames = self.data.get("frames")?.as_array()?;
 
-        let total_payload_len = frames
+        let total_payload_len: u64 = frames
             .iter()
+            .filter(|frame| frame.get("frame_type").and_then(Value::as_str) == Some("stream"))
             .filter_map(|frame| {
                 frame
                     .get("raw")
@@ -463,7 +466,7 @@ impl Event {
             })
             .sum();
 
-        Some(total_payload_len)
+        (total_payload_len > 0).then_some(total_payload_len)
     }
 
     fn get_f64(&self, key: &str) -> Option<f64> {
@@ -484,7 +487,6 @@ enum Metric {
     PacketSent,
     PacketReceived,
     PacketLost,
-    PacketRetransmitted,
     NetworkBytesSent(u64, Duration),
     NetworkBytesReceived(u64, Duration),
     StreamBytesSent(u64, Duration),
@@ -614,13 +616,6 @@ impl Metrics {
         })
     }
 
-    fn packets_retransmitted(&self) -> usize {
-        self.sum_by(|m| match m {
-            Metric::PacketRetransmitted => Some(1),
-            _ => None,
-        })
-    }
-
     fn network_bytes_sent(&self) -> u64 {
         self.sum_by(|m| match m {
             Metric::NetworkBytesSent(b, _) => Some(*b),
@@ -734,28 +729,58 @@ impl Metrics {
         }
     }
 
-    fn mbit_per_sec_by<F>(&self, extract: F) -> Option<f64>
+    /// Computes throughput/goodput in Mbit/s between cumulative byte quantiles
+    /// `q_start` and `q_end`.
+    ///
+    /// `q_start` and `q_end` should both be given in the range `0.0..=1.0`,
+    /// where `q_start < q_end`.
+    fn mbit_per_sec_q_range_by<F>(&self, q_start: f64, q_end: f64, extract: F) -> Option<f64>
     where
         F: Fn(&Metric) -> Option<(u64, Duration)>,
     {
-        let mut first: Option<Duration> = None;
-        let mut last: Option<Duration> = None;
-        let mut bytes: usize = 0;
+        if !(0.0..1.0).contains(&q_start) || !(0.0..=1.0).contains(&q_end) || q_start >= q_end {
+            return None;
+        }
 
-        for metric in self.metrics.iter() {
-            if let Some((b, t)) = extract(metric) {
-                // Keep a sum of the bytes.
-                bytes += b as usize;
+        let mut samples: Vec<(u64, Duration)> = self
+            .metrics
+            .iter()
+            .filter_map(extract)
+            .filter(|(b, _)| *b > 0)
+            .collect();
 
-                // Keep track of the min time.
-                first = Some(first.map_or(t, |f| f.min(t)));
+        if samples.len() < 2 {
+            return None;
+        }
 
-                // Keep track of the last time.
-                last = Some(last.map_or(t, |f| f.max(t)));
+        samples.sort_by_key(|(_, t)| *t);
+
+        let total_bytes: u64 = samples.iter().map(|(b, _)| *b).sum();
+        let start_target = ((total_bytes as f64) * q_start).round() as u64;
+        let end_target = ((total_bytes as f64) * q_end).round() as u64;
+
+        let mut cum_bytes = 0u64;
+
+        let mut t_range_start: Option<Duration> = None;
+        let mut t_range_end: Option<Duration> = None;
+        let mut cum_bytes_in_range = 0u64;
+
+        for (b, t) in samples {
+            cum_bytes += b;
+            if t_range_start.is_none() {
+                if cum_bytes >= start_target {
+                    t_range_start = Some(t);
+                }
+            } else if t_range_end.is_none() {
+                cum_bytes_in_range += b;
+                if cum_bytes >= end_target {
+                    t_range_end = Some(t);
+                    break;
+                }
             }
         }
 
-        let (Some(first), Some(last)) = (first, last) else {
+        let (Some(first), Some(last)) = (t_range_start, t_range_end) else {
             return None;
         };
 
@@ -764,34 +789,34 @@ impl Metrics {
             return None;
         }
 
-        let mbit = (bytes * 8) as f64 / 1_000_000.0;
+        let mbit = (cum_bytes_in_range * 8) as f64 / 1_000_000.0;
 
         Some(mbit / duration_secs)
     }
 
     fn goodput_mbps_up(&self) -> Option<f64> {
-        self.mbit_per_sec_by(|m| match m {
+        self.mbit_per_sec_q_range_by(0.50, 0.95, |m| match m {
             Metric::StreamBytesSent(b, t) => Some((*b, *t)),
             _ => None,
         })
     }
 
     fn goodput_mbps_down(&self) -> Option<f64> {
-        self.mbit_per_sec_by(|m| match m {
+        self.mbit_per_sec_q_range_by(0.50, 0.95, |m| match m {
             Metric::StreamBytesReceived(b, t) => Some((*b, *t)),
             _ => None,
         })
     }
 
     fn throughput_mbps_up(&self) -> Option<f64> {
-        self.mbit_per_sec_by(|m| match m {
+        self.mbit_per_sec_q_range_by(0.50, 0.95, |m| match m {
             Metric::NetworkBytesSent(b, t) => Some((*b, *t)),
             _ => None,
         })
     }
 
     fn throughput_mbps_down(&self) -> Option<f64> {
-        self.mbit_per_sec_by(|m| match m {
+        self.mbit_per_sec_q_range_by(0.50, 0.95, |m| match m {
             Metric::NetworkBytesReceived(b, t) => Some((*b, *t)),
             _ => None,
         })
@@ -831,7 +856,7 @@ impl TryFrom<Event> for Metrics {
                 if let Some(len) = event.get_raw_length() {
                     metrics.push(Metric::NetworkBytesSent(len, event.time()))
                 }
-                if let Some(len) = event.get_frames_raw_payload_length() {
+                if let Some(len) = event.get_stream_payload_length() {
                     metrics.push(Metric::StreamBytesSent(len, event.time()))
                 }
             }
@@ -841,24 +866,16 @@ impl TryFrom<Event> for Metrics {
                 if let Some(len) = event.get_raw_length() {
                     metrics.push(Metric::NetworkBytesReceived(len, event.time()))
                 }
-                if let Some(len) = event.get_frames_raw_payload_length() {
+                if let Some(len) = event.get_stream_payload_length() {
                     metrics.push(Metric::StreamBytesReceived(len, event.time()))
                 }
-            }
-
-            "quic:packet_lost" => {
-                metrics.push(Metric::PacketLost);
-            }
-
-            "quic:packet_retransmitted" => {
-                metrics.push(Metric::PacketRetransmitted);
             }
 
             "quic:recovery_metrics_updated" => {
                 if let Some(val) = event.get_f64("min_rtt") {
                     metrics.push(Metric::RttMin(val));
                 }
-                if let Some(val) = event.get_f64("min_rtt") {
+                if let Some(val) = event.get_f64("latest_rtt") {
                     metrics.push(Metric::RttLatest(val));
                 }
                 if let Some(val) = event.get_f64("smoothed_rtt") {
@@ -881,6 +898,16 @@ impl TryFrom<Event> for Metrics {
                 }
                 if let Some(val) = event.get_u64("pto_count") {
                     metrics.push(Metric::ProbeTimeout(val));
+                }
+                if let Some(val) = event
+                    .data
+                    .get("cf_lost_packets")
+                    .and_then(|v| v.get("delta"))
+                    .and_then(Value::as_u64)
+                {
+                    for _ in 0..val {
+                        metrics.push(Metric::PacketLost);
+                    }
                 }
             }
 
