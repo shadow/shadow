@@ -290,9 +290,7 @@ impl SyscallHandler {
 
         // Condition will exist after a wakeup.
         let expected_wakeup_time = {
-            let cond_ref = ctx.objs.thread.syscall_condition_borrow();
-
-            let Some(cond) = cond_ref.as_ref() else {
+            let Some(cond) = &ctx.pending_cond else {
                 // Didn't sleep yet; block the thread now.
                 return Err(SyscallError::new_blocked_until(abs_wakeup_time, false));
             };

@@ -4,8 +4,10 @@ use std::borrow::Cow;
 use std::time::Duration;
 
 use linux_api::errno::Errno;
+use linux_api::signal::Signal;
 use linux_api::syscall::SyscallNum;
 use shadow_shim_helper_rs::HostId;
+use shadow_shim_helper_rs::emulated_time::EmulatedTime;
 use shadow_shim_helper_rs::shadow_syscalls::ShadowSyscallNum;
 use shadow_shim_helper_rs::simulation_time::SimulationTime;
 use shadow_shim_helper_rs::syscall_types::SyscallArgs;
@@ -17,7 +19,9 @@ use crate::cshadow as c;
 use crate::host::context::ThreadContext;
 use crate::host::descriptor::Descriptor;
 use crate::host::descriptor::descriptor_table::{DescriptorHandle, DescriptorTable};
+use crate::host::host::Host;
 use crate::host::process::ProcessId;
+use crate::host::syscall::condition::SyscallCondition;
 use crate::host::syscall::formatter::log_syscall_simple;
 use crate::host::syscall::is_shadow_syscall;
 use crate::host::syscall::types::SyscallReturn;
@@ -58,6 +62,37 @@ mod wait;
 type LegacySyscallFn =
     unsafe extern "C-unwind" fn(*mut SyscallHandler, *const SyscallArgs) -> SyscallReturn;
 
+/// Encodes the status of a syscall after trying to invoke it.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SyscallStatus {
+    /// The syscall invocation has completed. The register holds the return value, which is negative in case
+    /// the syscall handler determined there was an error. The bool is true if the
+    Complete(SyscallReg, bool),
+    Pending,
+    DoNative,
+}
+
+/// Represents the current state of the syscall handler and the most recent
+/// attempted syscall invocation.
+enum State {
+    /// We either have yet to execute a syscall, or the last one completed.
+    Idle,
+    /// True if we are currently running a syscall handler. Holds a bool that is
+    /// true if it is running because a pending condition timeout expired.
+    ///
+    /// Deprecated: remove after C API is removed.
+    Running(bool),
+    /// The previous syscall invocation could not complete because it is, e.g.,
+    /// waiting for a socket to be readable/writable or waiting for a timeout.
+    /// We store the pending syscall number and the events that need to occur to
+    /// be able to resume.
+    Pending(SyscallNum, SyscallCondition),
+    /// The previous syscall invocation completed, but we needed to defer the
+    /// result to move time forward to absorb unblocked syscall CPU latency. We
+    /// can return the completed status when the caller resumes.
+    Deferred(SyscallNum, SyscallCondition, SyscallStatus),
+}
+
 // Will eventually contain syscall handler state once migrated from the c handler
 pub struct SyscallHandler {
     /// The host that this `SyscallHandler` belongs to. Intended to be used for logging.
@@ -70,14 +105,8 @@ pub struct SyscallHandler {
     num_syscalls: u64,
     /// A counter for individual syscalls.
     syscall_counter: Option<Counter>,
-    /// If we are currently blocking a specific syscall, i.e., waiting for a socket to be
-    /// readable/writable or waiting for a timeout, the syscall number of that function is stored
-    /// here. Will be `None` if a syscall is not currently blocked.
-    blocked_syscall: Option<SyscallNum>,
-    /// In some cases the syscall handler completes, but we block the caller anyway to move time
-    /// forward. This stores the result of the completed syscall, to be returned when the caller
-    /// resumes.
-    pending_result: Option<SyscallResult>,
+    /// The current state of the handler.
+    state: State,
     /// We use this epoll to service syscalls that need to block on the status of multiple
     /// descriptors, like poll.
     epoll: SendPointer<c::Epoll>,
@@ -103,8 +132,7 @@ impl SyscallHandler {
             thread_id,
             num_syscalls: 0,
             syscall_counter: count_syscalls.then(Counter::new),
-            blocked_syscall: None,
-            pending_result: None,
+            state: State::Idle,
             epoll: unsafe { SendPointer::new(c::epoll_new()) },
             #[cfg(feature = "perf_timers")]
             perf_duration_current: Duration::ZERO,
@@ -113,39 +141,49 @@ impl SyscallHandler {
         }
     }
 
-    pub fn syscall(&mut self, ctx: &ThreadContext, args: &SyscallArgs) -> SyscallResult {
+    pub fn syscall(&mut self, ctx: &ThreadContext, args: &SyscallArgs) -> SyscallStatus {
         // it wouldn't make sense if we were given a different host, process, and thread
         assert_eq!(ctx.host.id(), self.host_id);
         assert_eq!(ctx.process.id(), self.process_id);
         assert_eq!(ctx.thread.id(), self.thread_id);
 
-        let syscall = SyscallNum::new(args.number.try_into().unwrap());
-        let syscall_name = syscall.to_str().unwrap_or("unknown-syscall");
+        let syscall_num = SyscallNum::new(args.number.try_into().unwrap());
+        let syscall_name = syscall_num.to_str().unwrap_or("unknown-syscall");
 
-        // make sure that we either don't have a blocked syscall, or if we blocked a syscall, then
-        // that same syscall should be executed again when it becomes unblocked
-        if let Some(blocked_syscall) = self.blocked_syscall
-            && blocked_syscall != syscall
-        {
-            panic!(
-                "We blocked syscall {blocked_syscall} but syscall {syscall} is unexpectedly being invoked"
-            );
-        }
+        // We should never invoke a syscall while we are _already_ running one.
+        assert!(!matches!(self.state, State::Running(_)));
 
-        // were we previously blocked on this same syscall?
-        let was_blocked = self.blocked_syscall.is_some();
+        let prev_state = std::mem::replace(&mut self.state, State::Idle);
 
-        if let Some(pending_result) = self.pending_result.take() {
-            // The syscall was already completed, but we delayed the response to yield the CPU.
-            // Return that response now.
-            log::trace!("Returning delayed result");
-            assert!(!matches!(pending_result, Err(SyscallError::Blocked(_))));
+        // Will be Some if we were previously blocked on this syscall.
+        let pending_cond = match prev_state {
+            State::Idle => None,
+            State::Running(_) => None,
+            State::Pending(num, cond) => {
+                // Make sure the pending syscall is being executed again.
+                assert_eq!(num, syscall_num, "expected syscall {num} got {syscall_num}");
+                Some(cond)
+            }
+            State::Deferred(num, cond, status) => {
+                // The syscall was already completed, but we delayed the
+                // response to yield the CPU.
+                assert_eq!(num, syscall_num, "expected syscall {num} got {syscall_num}");
+                assert_ne!(status, SyscallStatus::Pending);
 
-            self.blocked_syscall = None;
-            self.pending_result = None;
+                // Check if we absorbed all of the CPU time yet.
+                if Worker::current_time().unwrap() < cond.timeout().unwrap() {
+                    // We can get here if we received an interrupt while waiting
+                    // for time to progress, but we have more time to absorb.
+                    self.state = State::Deferred(num, cond, status);
+                    return SyscallStatus::Pending;
+                } else {
+                    // All time is absorbed, return the deferred result now.
+                    return status;
+                }
+            }
+        };
 
-            return pending_result;
-        }
+        let was_blocked = pending_cond.is_some();
 
         log::trace!(
             "SYSCALL_HANDLER_PRE: {} ({}){} — ({}, tid={})",
@@ -172,7 +210,22 @@ impl SyscallHandler {
         #[cfg(feature = "perf_timers")]
         let timer = PerfTimer::new_started();
 
-        let mut rv = self.run_handler(ctx, args);
+        // The previous pending condition is dropped after this block.
+        let mut rv = {
+            // The context that will be accessible to the syscall handler.
+            let mut ctx = SyscallContext {
+                objs: ctx,
+                args,
+                handler: self,
+                pending_cond,
+            };
+
+            // We only need to store the did_timeout_expire bool to support C
+            // API, which does not have access to the ctx.
+            ctx.handler.state = State::Running(ctx.did_timeout_expire());
+
+            Self::run_handler(&mut ctx)
+        };
 
         #[cfg(feature = "perf_timers")]
         {
@@ -242,7 +295,7 @@ impl SyscallHandler {
         // transferred)."
 
         if let Err(SyscallError::Blocked(ref blocked)) = rv {
-            // the syscall wants to block, but is there a signal pending?
+            // The syscall wants to block, but is there a signal pending?
             let is_unblocked_signal_pending = ctx
                 .thread
                 .unblocked_signal_pending(ctx.process, &ctx.host.shim_shmem_lock_borrow().unwrap());
@@ -253,79 +306,105 @@ impl SyscallHandler {
             }
         }
 
-        if ctx.process.is_running() && !matches!(rv, Err(SyscallError::Blocked(_))) {
-            let host_shmem = ctx.host.shim_shmem();
-            let mut host_shmem_prot = ctx.host.shim_shmem_lock_borrow_mut().unwrap();
-
-            // increment unblocked syscall latency, but only for non-shadow-syscalls, since the
-            // latter are part of Shadow's internal plumbing; they shouldn't necessarily "consume"
-            // time
-            if ctx.host.shim_shmem().model_unblocked_syscall_latency && !is_shadow_syscall(syscall)
-            {
-                host_shmem_prot.unapplied_cpu_latency += host_shmem.unblocked_syscall_latency;
+        let status = match rv {
+            // Restartable is N/A for non-error result (and non-EINTR result in particular).
+            Ok(reg) => SyscallStatus::Complete(reg, false),
+            Err(SyscallError::Failed(x)) => {
+                let reg = SyscallReg::from(-(i64::from(x.errno)));
+                SyscallStatus::Complete(reg, x.restartable)
             }
-
-            log::trace!(
-                "Unapplied CPU latency amt={}ns max={}ns",
-                host_shmem_prot.unapplied_cpu_latency.as_nanos(),
-                host_shmem.max_unapplied_cpu_latency.as_nanos()
-            );
-
-            if host_shmem_prot.unapplied_cpu_latency > host_shmem.max_unapplied_cpu_latency {
-                let new_time = Worker::current_time().unwrap()
-                    + core::mem::replace(
-                        &mut host_shmem_prot.unapplied_cpu_latency,
-                        SimulationTime::ZERO,
-                    );
-                if new_time <= Worker::max_event_runahead_time(ctx.host) {
-                    // The new time is early enough that we can safely just increment to that time.
-                    // i.e. there are no threads or other events scheduled to
-                    // run on this worker before `new_time`.
-                    log::trace!(
-                        "Reached max-unapplied-cpu-latency, but not max runahead; Incrementing time"
-                    );
-                    Worker::set_current_time(new_time);
-                } else {
-                    // We can't safely increment to the new time, e.g. because
-                    // there are other events or the end of the current
-                    // scheduler round scheduled to happen first.  Reschedule
-                    // the current thread to run at the new time instead of
-                    // incrementing it.
-                    log::trace!(
-                        "Reached max-unapplied-cpu-latency, and max runahead; Rescheduling"
-                    );
-
-                    // Save the syscall result so that we can return it later
-                    // instead of re-executing the syscall.
-                    assert!(self.pending_result.is_none());
-                    self.pending_result = Some(rv);
-
-                    rv = Err(SyscallError::new_blocked_until(new_time, false));
-                }
+            Err(SyscallError::Blocked(x)) => {
+                // We do not need to defer the result in this case.
+                x.condition.wait(ctx.host, ctx.process, ctx.thread);
+                self.state = State::Pending(syscall_num, x.condition);
+                return SyscallStatus::Pending;
             }
-        }
+            Err(SyscallError::Native) => SyscallStatus::DoNative,
+        };
 
-        if matches!(rv, Err(SyscallError::Blocked(_))) {
-            // we are blocking: store the syscall number so we know to expect the same syscall again
-            // when it unblocks
-            self.blocked_syscall = Some(syscall);
+        if ctx.process.is_running()
+            && let Some(defer_time) = self.handle_unblocked_latency(ctx, syscall_num)
+        {
+            let defer_cond = SyscallCondition::new_from_wakeup_time(defer_time);
+            defer_cond.wait(ctx.host, ctx.process, ctx.thread);
+            self.state = State::Deferred(syscall_num, defer_cond, status);
+            SyscallStatus::Pending
         } else {
-            self.blocked_syscall = None;
+            self.state = State::Idle;
+            status
+        }
+    }
+
+    fn handle_unblocked_latency(
+        &mut self,
+        ctx: &ThreadContext,
+        num: SyscallNum,
+    ) -> Option<EmulatedTime> {
+        let host_shmem = ctx.host.shim_shmem();
+        let mut host_shmem_prot = ctx.host.shim_shmem_lock_borrow_mut().unwrap();
+
+        // increment unblocked syscall latency, but only for non-shadow-syscalls, since the
+        // latter are part of Shadow's internal plumbing; they shouldn't necessarily "consume"
+        // time
+        if ctx.host.shim_shmem().model_unblocked_syscall_latency && !is_shadow_syscall(num) {
+            host_shmem_prot.unapplied_cpu_latency += host_shmem.unblocked_syscall_latency;
         }
 
-        rv
+        log::trace!(
+            "Unapplied CPU latency amt={}ns max={}ns",
+            host_shmem_prot.unapplied_cpu_latency.as_nanos(),
+            host_shmem.max_unapplied_cpu_latency.as_nanos()
+        );
+
+        if host_shmem_prot.unapplied_cpu_latency > host_shmem.max_unapplied_cpu_latency {
+            let new_time = Worker::current_time().unwrap()
+                + core::mem::replace(
+                    &mut host_shmem_prot.unapplied_cpu_latency,
+                    SimulationTime::ZERO,
+                );
+            if new_time <= Worker::max_event_runahead_time(ctx.host) {
+                // The new time is early enough that we can safely just increment to that time.
+                // i.e. there are no threads or other events scheduled to
+                // run on this worker before `new_time`.
+                log::trace!(
+                    "Reached max-unapplied-cpu-latency, but not max runahead; Incrementing time"
+                );
+                Worker::set_current_time(new_time);
+            } else {
+                // We can't safely increment to the new time, e.g. because
+                // there are other events or the end of the current
+                // scheduler round scheduled to happen first.  Reschedule
+                // the current thread to run at the new time instead of
+                // incrementing it.
+                log::trace!("Reached max-unapplied-cpu-latency, and max runahead; Rescheduling");
+
+                // Defer the result until the new time.
+                return Some(new_time);
+            }
+        }
+
+        None
+    }
+
+    pub fn interrupt_with_signal(&mut self, host: &Host, signal: Signal) -> bool {
+        match &mut self.state {
+            State::Idle => false,
+            State::Running(_) => false,
+            State::Pending(_, cond) => cond.wakeup_for_signal(host, signal),
+            State::Deferred(_, cond, _) => cond.wakeup_for_signal(host, signal),
+        }
+    }
+
+    /// Cancels any pending wakeups we may have scheduled.
+    pub fn handle_process_exit(&mut self) {
+        // Drop any syscall condition we are holding to cancel a pending wakeup.
+        self.state = State::Idle;
     }
 
     #[allow(non_upper_case_globals)]
-    fn run_handler(&mut self, ctx: &ThreadContext, args: &SyscallArgs) -> SyscallResult {
-        let mut ctx = SyscallContext {
-            objs: ctx,
-            args,
-            handler: self,
-        };
-
-        let syscall = SyscallNum::new(ctx.args.number.try_into().unwrap());
-        let syscall_name = syscall.to_str().unwrap_or("unknown-syscall");
+    fn run_handler(mut ctx: &mut SyscallContext) -> SyscallResult {
+        let syscall_num = SyscallNum::new(ctx.args.number.try_into().unwrap());
+        let syscall_name = syscall_num.to_str().unwrap_or("unknown-syscall");
 
         macro_rules! handle {
             ($f:ident) => {{
@@ -350,7 +429,7 @@ impl SyscallHandler {
             }};
         }
 
-        match syscall {
+        match syscall_num {
             // SHADOW-HANDLED SYSCALLS
             //
             SyscallNum::NR_accept => handle!(accept),
@@ -591,7 +670,7 @@ impl SyscallHandler {
             //
             _ => {
                 log_once_per_value_at_level!(
-                    syscall,
+                    syscall_num,
                     SyscallNum,
                     log::Level::Warn,
                     log::Level::Debug,
@@ -605,7 +684,7 @@ impl SyscallHandler {
 
                 let rv = Err(Errno::ENOSYS.into());
 
-                let (syscall_name, syscall_args) = match syscall.to_str() {
+                let (syscall_name, syscall_args) = match syscall_num.to_str() {
                     // log it in the form "poll(...)"
                     Some(syscall_name) => (syscall_name, Cow::Borrowed("...")),
                     // log it in the form "syscall(X, ...)"
@@ -625,31 +704,6 @@ impl SyscallHandler {
                 rv
             }
         }
-    }
-
-    /// Did the last syscall result in `SyscallError::Blocked`? If called from a syscall handler and
-    /// `is_blocked()` returns `true`, then the current syscall is the same syscall that previously
-    /// blocked. For example, if currently running the `connect` syscall handler and `is_blocked()`
-    /// is `true`, then the previous syscall handler that ran was also `connect` and it returned
-    /// `SyscallError::Blocked`.
-    pub fn is_blocked(&self) -> bool {
-        self.blocked_syscall.is_some()
-    }
-
-    pub fn did_listen_timeout_expire(&self) -> bool {
-        // will be `None` if the syscall condition doesn't exist or there's no timeout
-        let timeout = Worker::with_active_thread(|t| {
-            assert_eq!(t.id(), self.thread_id);
-            t.syscall_condition_borrow()
-                .as_ref()
-                .and_then(|x| x.timeout())
-        })
-        .unwrap();
-
-        // true if there is a timeout and it's before or at the current time
-        timeout
-            .map(|timeout| Worker::current_time().unwrap() >= timeout)
-            .unwrap_or(false)
     }
 
     /// Internal helper that returns the `Descriptor` for the fd if it exists, otherwise returns
@@ -725,6 +779,30 @@ pub struct SyscallContext<'a, 'b> {
     pub objs: &'a ThreadContext<'b>,
     pub args: &'a SyscallArgs,
     pub handler: &'a mut SyscallHandler,
+    pub pending_cond: Option<SyscallCondition>,
+}
+
+impl<'a, 'b> SyscallContext<'a, 'b> {
+    /// Did the last syscall result in `SyscallError::Blocked`? If called from a
+    /// syscall handler and `is_blocked()` returns `true`, then the current
+    /// syscall is the same syscall that previously blocked. For example, if
+    /// currently running the `connect` syscall handler and `is_blocked()` is
+    /// `true`, then the previous syscall handler that ran was also `connect`
+    /// and it returned `SyscallError::Blocked`.
+    pub fn was_blocked(&self) -> bool {
+        self.pending_cond.is_some()
+    }
+
+    /// Returns true if this syscall invocation resulted in a pending condition,
+    /// the pending condition had a timeout, and the timeout time is before or
+    /// at the current time.
+    pub fn did_timeout_expire(&self) -> bool {
+        self.pending_cond
+            .as_ref()
+            .and_then(|x| x.timeout())
+            .map(|timeout| Worker::current_time().unwrap() >= timeout)
+            .unwrap_or(false)
+    }
 }
 
 pub trait SyscallHandlerFn<T> {
@@ -918,17 +996,15 @@ mod export {
     }
 
     #[unsafe(no_mangle)]
-    pub extern "C-unwind" fn rustsyscallhandler_wasBlocked(sys: *const SyscallHandler) -> bool {
-        let sys = unsafe { sys.as_ref() }.unwrap();
-        sys.is_blocked()
-    }
-
-    #[unsafe(no_mangle)]
     pub extern "C-unwind" fn rustsyscallhandler_didListenTimeoutExpire(
         sys: *const SyscallHandler,
     ) -> bool {
         let sys = unsafe { sys.as_ref() }.unwrap();
-        sys.did_listen_timeout_expire()
+        if let State::Running(did_timeout_expire) = &sys.state {
+            *did_timeout_expire
+        } else {
+            false
+        }
     }
 
     #[unsafe(no_mangle)]

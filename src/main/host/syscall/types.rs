@@ -10,7 +10,7 @@ use shadow_shim_helper_rs::emulated_time::EmulatedTime;
 use shadow_shim_helper_rs::syscall_types::{ForeignPtr, SyscallReg};
 
 use crate::cshadow as c;
-use crate::host::descriptor::{File, FileState};
+use crate::host::descriptor::{File, FileState, OpenFile};
 use crate::host::futex_table::FutexRef;
 use crate::host::syscall::Trigger;
 use crate::host::syscall::condition::SyscallCondition;
@@ -241,13 +241,22 @@ impl SyscallError {
         })
     }
 
-    /// Returns the [condition](SyscallCondition) that the syscall is blocked on.
-    pub fn blocked_condition(&mut self) -> Option<&mut SyscallCondition> {
-        if let Self::Blocked(Blocked { condition, .. }) = self {
-            Some(condition)
-        } else {
-            None
+    /// Adds a timeout as a reason a pending syscall could become unblocked.
+    /// This call has no effect on Failed or Native error types.
+    pub fn with_timeout(mut self, unblock_time: EmulatedTime) -> Self {
+        if let Self::Blocked(x) = &mut self {
+            x.condition.set_timeout(Some(unblock_time));
         }
+        self
+    }
+
+    /// Holds the file open while the error is in a Blocked state.. This call
+    /// has no effect on Failed or Native error types.
+    pub fn with_ofile(mut self, ofile: OpenFile) -> Self {
+        if let Self::Blocked(x) = &mut self {
+            x.condition.set_active_file(ofile);
+        }
+        self
     }
 }
 

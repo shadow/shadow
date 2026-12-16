@@ -8,7 +8,7 @@ use linux_api::fcntl::DescriptorFlags;
 use linux_api::mman::{MapFlags, ProtFlags};
 use linux_api::posix_types::Pid;
 use linux_api::sched::{Sched, SchedFlags, sched_attr};
-use linux_api::signal::stack_t;
+use linux_api::signal::{Signal, stack_t};
 use shadow_shim_helper_rs::HostId;
 use shadow_shim_helper_rs::explicit_drop::ExplicitDrop;
 use shadow_shim_helper_rs::rootedcell::rc::RootedRc;
@@ -20,11 +20,10 @@ use shadow_shmem::allocator::{ShMemBlock, shmalloc};
 use super::context::ProcessContext;
 use super::descriptor::descriptor_table::{DescriptorHandle, DescriptorTable};
 use super::host::Host;
-use super::managed_thread::{self, ManagedThread};
+use super::managed_thread::ManagedThread;
 use super::process::{Process, ProcessId};
 use crate::cshadow as c;
 use crate::host::descriptor::DropPosixRecordLocks;
-use crate::host::syscall::condition::SyscallCondition;
 use crate::host::syscall::handler::SyscallHandler;
 use crate::utility::callback_queue::CallbackQueue;
 use crate::utility::{IsSend, ObjectCounter, syscall};
@@ -39,6 +38,16 @@ pub enum ResumeResult {
     ExitedThread(i32),
     /// The process has exited.
     ExitedProcess,
+}
+
+/// The reason why an attempt to interrupt a thread failed.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ThreadInterruptError {
+    /// The signal was blocked.
+    SignalBlocked,
+    /// The thread is not in an interruptable state, which usually means there
+    /// is no pending syscall that is blocking execution.
+    NotInterruptable,
 }
 
 /// A virtual Thread in Shadow. Currently a thin wrapper around the C Thread,
@@ -61,9 +70,6 @@ pub struct Thread {
     // any RootedRc members we could get rid of the requirement to explicitly
     // drop Thread.
     desc_table: Option<RootedRc<RootedRefCell<DescriptorTable>>>,
-    /// If we're currently blocking a syscall, this holds the condition that
-    /// will cause it to become unblocked.
-    cond: RefCell<Option<SyscallCondition>>,
     /// The native, managed thread
     mthread: RefCell<ManagedThread>,
     _counter: ObjectCounter,
@@ -168,8 +174,6 @@ impl Thread {
             ));
         }
 
-        *self.cond.get_mut() = None;
-
         self.id = new_tid;
     }
 
@@ -247,22 +251,6 @@ impl Thread {
     /// Typically this is true for the first thread created in a process.
     pub fn is_leader(&self) -> bool {
         self.id == self.process_id.into()
-    }
-
-    pub fn syscall_condition_borrow<'a>(
-        &'a self,
-    ) -> impl Deref<Target = Option<SyscallCondition>> + 'a {
-        self.cond.borrow()
-    }
-
-    pub fn syscall_condition_borrow_mut<'a>(
-        &'a self,
-    ) -> impl DerefMut<Target = Option<SyscallCondition>> + 'a {
-        self.cond.borrow_mut()
-    }
-
-    pub fn cleanup_syscall_condition(&self) {
-        *self.cond.borrow_mut() = None;
     }
 
     pub fn descriptor_table(&self) -> &RootedRc<RootedRefCell<DescriptorTable>> {
@@ -459,7 +447,6 @@ impl Thread {
                 host.root(),
                 SyscallHandler::new(host.id(), pid, tid, host.params.use_syscall_counters),
             ),
-            cond: RefCell::new(None),
             id: tid,
             host_id: host.id(),
             process_id: pid,
@@ -492,38 +479,44 @@ impl Thread {
     }
 
     pub fn resume(&self, ctx: &ProcessContext) -> ResumeResult {
-        // Ensure the condition isn't triggered again, but don't clear it yet.
-        // Syscall handler can still access.
-        if let Some(cond) = self.cond.borrow().as_ref() {
-            cond.cancel();
-        }
-
         let mut syscall_handler = self.syscallhandler.borrow_mut(ctx.host.root());
 
-        let res = self
-            .mthread
+        self.mthread
             .borrow()
-            .resume(&ctx.with_thread(self), &mut syscall_handler);
+            .resume(&ctx.with_thread(self), &mut syscall_handler)
+    }
 
-        // Now we're done with old condition.
-        *self.cond.borrow_mut() = None;
-
-        match res {
-            managed_thread::ResumeResult::Blocked(cond) => {
-                // Wait on new condition.
-                *self.cond.borrow_mut() = Some(cond);
-                if let Some(cond) = self.cond.borrow().as_ref() {
-                    cond.wait(ctx.host, ctx.process, self);
-                }
-                ResumeResult::Blocked
+    pub fn interrupt_with_signal(
+        &self,
+        host: &Host,
+        signal: Signal,
+    ) -> Result<(), ThreadInterruptError> {
+        {
+            let thread_shmem = self.shmem();
+            let host_lock = host.shim_shmem_lock_borrow().unwrap();
+            let thread_shmem_protected = thread_shmem.protected.borrow(&host_lock.root);
+            let blocked_signals = thread_shmem_protected.blocked_signals;
+            if blocked_signals.has(signal) {
+                return Err(ThreadInterruptError::SignalBlocked);
             }
-            managed_thread::ResumeResult::ExitedThread(c) => ResumeResult::ExitedThread(c),
-            managed_thread::ResumeResult::ExitedProcess => ResumeResult::ExitedProcess,
+        }
+
+        // Check if we can interrupt a pending syscall.
+        if self
+            .syscallhandler
+            .borrow_mut(host.root())
+            .interrupt_with_signal(host, signal)
+        {
+            Ok(())
+        } else {
+            Err(ThreadInterruptError::NotInterruptable)
         }
     }
 
-    pub fn handle_process_exit(&self) {
-        self.cleanup_syscall_condition();
+    pub fn handle_process_exit(&self, host: &Host) {
+        self.syscallhandler
+            .borrow_mut(host.root())
+            .handle_process_exit();
         self.mthread.borrow().handle_process_exit();
     }
 
@@ -708,12 +701,6 @@ mod export {
             std::ptr::from_ref(host)
         })
         .unwrap()
-    }
-
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C-unwind" fn thread_clearSysCallCondition(thread: *const Thread) {
-        let thread = unsafe { thread.as_ref().unwrap() };
-        thread.cleanup_syscall_condition();
     }
 
     /// Returns true iff there is an unblocked, unignored signal pending for this
