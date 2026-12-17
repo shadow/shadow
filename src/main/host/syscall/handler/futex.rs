@@ -149,7 +149,7 @@ impl SyscallHandler {
         let futex_val = mem.read(ptr)?;
 
         log::trace!("Futex value is {futex_val}, expected value is {expected_val}");
-        if !ctx.was_blocked() && futex_val != expected_val {
+        if !ctx.was_pending() && futex_val != expected_val {
             log::trace!("Futex values don't match, try again later");
             return Err(Errno::EAGAIN.into());
         }
@@ -161,7 +161,7 @@ impl SyscallHandler {
         let mut table = ctx.objs.host.futextable_borrow_mut();
         let futex = table.get(ptr);
 
-        if ctx.was_blocked() {
+        if ctx.was_pending() {
             let futex = futex.expect("syscall was blocked, but there wasn't an existing futex");
 
             let result;

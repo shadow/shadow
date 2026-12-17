@@ -65,10 +65,20 @@ type LegacySyscallFn =
 /// Encodes the status of a syscall after trying to invoke it.
 #[derive(Debug, PartialEq, Eq)]
 pub enum SyscallStatus {
-    /// The syscall invocation has completed. The register holds the return value, which is negative in case
-    /// the syscall handler determined there was an error. The bool is true if the
+    /// The syscall invocation has completed.
+    ///
+    /// The register holds the return value, which is negative in case the
+    /// syscall handler determined there was an error or the syscall was
+    /// interrupted.
+    ///
+    /// The bool is true if the syscall is restartable in the case that it was
+    /// interrupted by a signal, e.g., if the syscall was a `read` operation on
+    /// a socket without a configured timeout.
     Complete(SyscallReg, bool),
+    /// The syscall could not complete yet. It has arranged to be woken up (via
+    /// `host_resume`) when an event that allows it to complete has occured.
     Pending,
+    /// The syscall should be executed natively in the managed process.
     DoNative,
 }
 
@@ -77,10 +87,14 @@ pub enum SyscallStatus {
 enum State {
     /// We either have yet to execute a syscall, or the last one completed.
     Idle,
-    /// True if we are currently running a syscall handler. Holds a bool that is
-    /// true if it is running because a pending condition timeout expired.
+    /// We are currently running a syscall handler.
     ///
-    /// Deprecated: remove after C API is removed.
+    /// Holds a bool that is true if it is running because a pending condition
+    /// timeout expired. This is a workaround to support the C API function
+    /// `rustsyscallhandler_didListenTimeoutExpire`.
+    ///
+    /// The bool value is deprecated: it can be removed after the C API function
+    /// `rustsyscallhandler_didListenTimeoutExpire` is removed.
     Running(bool),
     /// The previous syscall invocation could not complete because it is, e.g.,
     /// waiting for a socket to be readable/writable or waiting for a timeout.
@@ -325,6 +339,8 @@ impl SyscallHandler {
         if ctx.process.is_running()
             && let Some(defer_time) = self.handle_unblocked_latency(ctx, syscall_num)
         {
+            // We have determined we need to wait to return this result to yield
+            // the CPU. Set up a wakeup mechanism specifically for this wait.
             let defer_cond = SyscallCondition::new_from_wakeup_time(defer_time);
             defer_cond.wait(ctx.host, ctx.process, ctx.thread);
             self.state = State::Deferred(syscall_num, defer_cond, status);
@@ -335,6 +351,11 @@ impl SyscallHandler {
         }
     }
 
+    /// Increments unblocked syscall latency, and attempts to absorb any latency
+    /// now if possible by adjusting the worker time. If we were unable to
+    /// absorb all time in this manner, we return the amount of remaining time
+    /// that we still need to absorb (which we can do by deferring our return of
+    /// the syscall result.)
     fn handle_unblocked_latency(
         &mut self,
         ctx: &ThreadContext,
@@ -343,9 +364,9 @@ impl SyscallHandler {
         let host_shmem = ctx.host.shim_shmem();
         let mut host_shmem_prot = ctx.host.shim_shmem_lock_borrow_mut().unwrap();
 
-        // increment unblocked syscall latency, but only for non-shadow-syscalls, since the
-        // latter are part of Shadow's internal plumbing; they shouldn't necessarily "consume"
-        // time
+        // Increment unblocked syscall latency, but only for
+        // non-shadow-syscalls, since the latter are part of Shadow's internal
+        // plumbing; they shouldn't necessarily "consume" time.
         if ctx.host.shim_shmem().model_unblocked_syscall_latency && !is_shadow_syscall(num) {
             host_shmem_prot.unapplied_cpu_latency += host_shmem.unblocked_syscall_latency;
         }
@@ -363,19 +384,18 @@ impl SyscallHandler {
                     SimulationTime::ZERO,
                 );
             if new_time <= Worker::max_event_runahead_time(ctx.host) {
-                // The new time is early enough that we can safely just increment to that time.
-                // i.e. there are no threads or other events scheduled to
-                // run on this worker before `new_time`.
+                // The new time is early enough that we can safely just
+                // increment to that time. i.e. there are no threads or other
+                // events scheduled to run on this worker before `new_time`.
                 log::trace!(
                     "Reached max-unapplied-cpu-latency, but not max runahead; Incrementing time"
                 );
                 Worker::set_current_time(new_time);
             } else {
-                // We can't safely increment to the new time, e.g. because
-                // there are other events or the end of the current
-                // scheduler round scheduled to happen first.  Reschedule
-                // the current thread to run at the new time instead of
-                // incrementing it.
+                // We can't safely increment to the new time, e.g. because there
+                // are other events or the end of the current scheduler round
+                // scheduled to happen first.  Reschedule the current thread to
+                // run at the new time instead of incrementing it.
                 log::trace!("Reached max-unapplied-cpu-latency, and max runahead; Rescheduling");
 
                 // Defer the result until the new time.
@@ -386,6 +406,11 @@ impl SyscallHandler {
         None
     }
 
+    /// If there is a pending or deferred syscall, and it is not yet scheduled
+    /// to wake up, then we schedule a wakeup (which will happen via a call to
+    /// `host_resume()`) and return true. Otherwise we return false, which could
+    /// mean either we are not in an interruptable state, or we did not schedule
+    /// a new wakeup because one was already schedule or the signal was blocked.
     pub fn interrupt_with_signal(&mut self, host: &Host, signal: Signal) -> bool {
         match &mut self.state {
             State::Idle => false,
@@ -784,12 +809,12 @@ pub struct SyscallContext<'a, 'b> {
 
 impl<'a, 'b> SyscallContext<'a, 'b> {
     /// Did the last syscall result in `SyscallError::Blocked`? If called from a
-    /// syscall handler and `is_blocked()` returns `true`, then the current
-    /// syscall is the same syscall that previously blocked. For example, if
-    /// currently running the `connect` syscall handler and `is_blocked()` is
-    /// `true`, then the previous syscall handler that ran was also `connect`
-    /// and it returned `SyscallError::Blocked`.
-    pub fn was_blocked(&self) -> bool {
+    /// syscall handler and this function returns `true`, then the current
+    /// syscall is the same syscall that previously pending. For example, if
+    /// currently running the `connect` syscall handler and this function
+    /// returns `true`, then the previous syscall handler that ran was also
+    /// `connect` and it returned `SyscallError::Blocked`.
+    pub fn was_pending(&self) -> bool {
         self.pending_cond.is_some()
     }
 
