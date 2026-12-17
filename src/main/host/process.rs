@@ -50,6 +50,7 @@ use crate::host::context::ProcessContext;
 use crate::host::descriptor::Descriptor;
 use crate::host::managed_thread::ManagedThread;
 use crate::host::syscall::formatter::FmtOptions;
+use crate::host::thread::ThreadInterruptError;
 use crate::utility::callback_queue::CallbackQueue;
 #[cfg(feature = "perf_timers")]
 use crate::utility::perf_timer::PerfTimer;
@@ -438,26 +439,19 @@ impl RunnableProcess {
         let threads = self.threads.borrow();
         for thread in threads.values() {
             let thread = thread.borrow(host.root());
-            {
-                let thread_shmem = thread.shmem();
-                let host_lock = host.shim_shmem_lock_borrow().unwrap();
-                let thread_shmem_protected = thread_shmem.protected.borrow(&host_lock.root);
-                let blocked_signals = thread_shmem_protected.blocked_signals;
-                if blocked_signals.has(signal) {
+            match thread.interrupt_with_signal(host, signal) {
+                Ok(()) => break,
+                Err(ThreadInterruptError::SignalBlocked) => continue,
+                Err(ThreadInterruptError::NotInterruptable) => {
+                    // Defensively handle this gracefully, but it probably shouldn't happen.
+                    // The only thread in the process not blocked on a syscall should be
+                    // the current-running thread (if any), but the caller should have
+                    // delivered the signal synchronously instead of using this function
+                    // in that case.
+                    warn!("thread {:?} is not interruptable. How?", thread.id());
                     continue;
                 }
             }
-            let Some(mut cond) = thread.syscall_condition_mut() else {
-                // Defensively handle this gracefully, but it probably shouldn't happen.
-                // The only thread in the process not blocked on a syscall should be
-                // the current-running thread (if any), but the caller should have
-                // delivered the signal synchronously instead of using this function
-                // in that case.
-                warn!("thread {:?} has no syscall_condition. How?", thread.id());
-                continue;
-            };
-            cond.wakeup_for_signal(host, signal);
-            break;
         }
     }
 
@@ -1455,7 +1449,7 @@ impl Process {
             let runnable = self.as_runnable().unwrap();
             let threads = std::mem::take(&mut *runnable.threads.borrow_mut());
             for (_tid, threadrc) in threads.into_iter() {
-                threadrc.borrow(host.root()).handle_process_exit();
+                threadrc.borrow(host.root()).handle_process_exit(host);
                 runnable.reap_thread(host, threadrc);
             }
         }

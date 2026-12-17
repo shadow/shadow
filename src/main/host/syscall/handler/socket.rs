@@ -204,9 +204,8 @@ impl SyscallHandler {
         // if we were previously blocked, get the active file from the last syscall handler
         // invocation since it may no longer exist in the descriptor table
         let file = ctx
-            .objs
-            .thread
-            .syscall_condition()
+            .pending_cond
+            .as_ref()
             // if this was for a C descriptor, then there won't be an active file object
             .and_then(|x| x.active_file().cloned());
 
@@ -249,7 +248,7 @@ impl SyscallHandler {
         };
 
         // call the socket's sendmsg(), and run any resulting events
-        let mut result = CallbackQueue::queue_and_run_with_legacy(|cb_queue| {
+        let result = CallbackQueue::queue_and_run_with_legacy(|cb_queue| {
             Socket::sendmsg(socket, args, &mut mem, &net_ns, &mut *rng, cb_queue)
         });
 
@@ -261,14 +260,7 @@ impl SyscallHandler {
         }
 
         // if the syscall will block, keep the file open until the syscall restarts
-        if let Some(err) = result.as_mut().err()
-            && let Some(cond) = err.blocked_condition()
-        {
-            cond.set_active_file(file);
-        }
-
-        let bytes_sent = result?;
-        Ok(bytes_sent)
+        result.map_err(|e| e.with_ofile(file))
     }
 
     log_syscall!(
@@ -287,9 +279,8 @@ impl SyscallHandler {
         // if we were previously blocked, get the active file from the last syscall handler
         // invocation since it may no longer exist in the descriptor table
         let file = ctx
-            .objs
-            .thread
-            .syscall_condition()
+            .pending_cond
+            .as_ref()
             // if this was for a C descriptor, then there won't be an active file object
             .and_then(|x| x.active_file().cloned());
 
@@ -327,7 +318,7 @@ impl SyscallHandler {
         };
 
         // call the socket's sendmsg(), and run any resulting events
-        let mut result = CallbackQueue::queue_and_run_with_legacy(|cb_queue| {
+        let result = CallbackQueue::queue_and_run_with_legacy(|cb_queue| {
             Socket::sendmsg(socket, args, &mut mem, &net_ns, &mut *rng, cb_queue)
         });
 
@@ -339,14 +330,7 @@ impl SyscallHandler {
         }
 
         // if the syscall will block, keep the file open until the syscall restarts
-        if let Some(err) = result.as_mut().err()
-            && let Some(cond) = err.blocked_condition()
-        {
-            cond.set_active_file(file);
-        }
-
-        let bytes_written = result?;
-        Ok(bytes_written)
+        result.map_err(|e| e.with_ofile(file))
     }
 
     log_syscall!(
@@ -371,9 +355,8 @@ impl SyscallHandler {
         // if we were previously blocked, get the active file from the last syscall handler
         // invocation since it may no longer exist in the descriptor table
         let file = ctx
-            .objs
-            .thread
-            .syscall_condition()
+            .pending_cond
+            .as_ref()
             // if this was for a C descriptor, then there won't be an active file object
             .and_then(|x| x.active_file().cloned());
 
@@ -411,22 +394,17 @@ impl SyscallHandler {
         };
 
         // call the socket's recvmsg(), and run any resulting events
-        let mut result = CallbackQueue::queue_and_run_with_legacy(|cb_queue| {
+        let msg = CallbackQueue::queue_and_run_with_legacy(|cb_queue| {
             Socket::recvmsg(socket, args, &mut mem, cb_queue)
-        });
-
+        })
         // if the syscall will block, keep the file open until the syscall restarts
-        if let Some(err) = result.as_mut().err()
-            && let Some(cond) = err.blocked_condition()
-        {
-            cond.set_active_file(file);
-        }
+        .map_err(|e| e.with_ofile(file))?;
 
         let RecvmsgReturn {
             return_val,
             addr: from_addr,
             ..
-        } = result?;
+        } = msg;
 
         if !addr_ptr.is_null() {
             io::write_sockaddr_and_len(&mut mem, from_addr.as_ref(), addr_ptr, addr_len_ptr)?;
@@ -451,9 +429,8 @@ impl SyscallHandler {
         // if we were previously blocked, get the active file from the last syscall handler
         // invocation since it may no longer exist in the descriptor table
         let file = ctx
-            .objs
-            .thread
-            .syscall_condition()
+            .pending_cond
+            .as_ref()
             // if this was for a C descriptor, then there won't be an active file object
             .and_then(|x| x.active_file().cloned());
 
@@ -487,18 +464,11 @@ impl SyscallHandler {
         };
 
         // call the socket's recvmsg(), and run any resulting events
-        let mut result = CallbackQueue::queue_and_run_with_legacy(|cb_queue| {
+        let result = CallbackQueue::queue_and_run_with_legacy(|cb_queue| {
             Socket::recvmsg(socket, args, &mut mem, cb_queue)
-        });
-
+        })
         // if the syscall will block, keep the file open until the syscall restarts
-        if let Some(err) = result.as_mut().err()
-            && let Some(cond) = err.blocked_condition()
-        {
-            cond.set_active_file(file);
-        }
-
-        let result = result?;
+        .map_err(|e| e.with_ofile(file))?;
 
         // write the socket address to the plugin and update the length in msg
         if !msg.name.is_null() {
@@ -665,9 +635,8 @@ impl SyscallHandler {
         // if we were previously blocked, get the active file from the last syscall handler
         // invocation since it may no longer exist in the descriptor table
         let file = ctx
-            .objs
-            .thread
-            .syscall_condition()
+            .pending_cond
+            .as_ref()
             // if this was for a C descriptor, then there won't be an active file object
             .and_then(|x| x.active_file().cloned());
 
@@ -685,16 +654,9 @@ impl SyscallHandler {
             }
         };
 
-        let mut result = Self::accept_helper(ctx, file.inner_file(), addr_ptr, addr_len_ptr, 0);
-
-        // if the syscall will block, keep the file open until the syscall restarts
-        if let Some(err) = result.as_mut().err()
-            && let Some(cond) = err.blocked_condition()
-        {
-            cond.set_active_file(file);
-        }
-
-        result
+        Self::accept_helper(ctx, file.inner_file(), addr_ptr, addr_len_ptr, 0)
+            // if the syscall will block, keep the file open until the syscall restarts
+            .map_err(|e| e.with_ofile(file))
     }
 
     log_syscall!(
@@ -715,9 +677,8 @@ impl SyscallHandler {
         // if we were previously blocked, get the active file from the last syscall handler
         // invocation since it may no longer exist in the descriptor table
         let file = ctx
-            .objs
-            .thread
-            .syscall_condition()
+            .pending_cond
+            .as_ref()
             // if this was for a C descriptor, then there won't be an active file object
             .and_then(|x| x.active_file().cloned());
 
@@ -735,16 +696,9 @@ impl SyscallHandler {
             }
         };
 
-        let mut result = Self::accept_helper(ctx, file.inner_file(), addr_ptr, addr_len_ptr, flags);
-
-        // if the syscall will block, keep the file open until the syscall restarts
-        if let Some(err) = result.as_mut().err()
-            && let Some(cond) = err.blocked_condition()
-        {
-            cond.set_active_file(file);
-        }
-
-        result
+        Self::accept_helper(ctx, file.inner_file(), addr_ptr, addr_len_ptr, flags)
+            // if the syscall will block, keep the file open until the syscall restarts
+            .map_err(|e| e.with_ofile(file))
     }
 
     fn accept_helper(
@@ -843,9 +797,8 @@ impl SyscallHandler {
         // if we were previously blocked, get the active file from the last syscall handler
         // invocation since it may no longer exist in the descriptor table
         let file = ctx
-            .objs
-            .thread
-            .syscall_condition()
+            .pending_cond
+            .as_ref()
             // if this was for a C descriptor, then there won't be an active file object
             .and_then(|x| x.active_file().cloned());
 
@@ -873,20 +826,11 @@ impl SyscallHandler {
         let mut rng = ctx.objs.host.random_mut();
         let net_ns = ctx.objs.host.network_namespace_borrow();
 
-        let mut result = CallbackQueue::queue_and_run_with_legacy(|cb_queue| {
+        CallbackQueue::queue_and_run_with_legacy(|cb_queue| {
             Socket::connect(socket, &addr, &net_ns, &mut *rng, cb_queue)
-        });
-
+        })
         // if the syscall will block, keep the file open until the syscall restarts
-        if let Some(err) = result.as_mut().err()
-            && let Some(cond) = err.blocked_condition()
-        {
-            cond.set_active_file(file);
-        }
-
-        result?;
-
-        Ok(())
+        .map_err(|e| e.with_ofile(file))
     }
 
     log_syscall!(

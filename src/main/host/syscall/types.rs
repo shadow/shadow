@@ -10,7 +10,7 @@ use shadow_shim_helper_rs::emulated_time::EmulatedTime;
 use shadow_shim_helper_rs::syscall_types::{ForeignPtr, SyscallReg};
 
 use crate::cshadow as c;
-use crate::host::descriptor::{File, FileState};
+use crate::host::descriptor::{File, FileState, OpenFile};
 use crate::host::futex_table::FutexRef;
 use crate::host::syscall::Trigger;
 use crate::host::syscall::condition::SyscallCondition;
@@ -156,33 +156,24 @@ impl From<SyscallReturn> for SyscallResult {
                     })),
                 }
             }
-            // SAFETY: XXX: We're assuming this points to a valid SysCallCondition.
-            SyscallReturn::Block(blocked) => Err(SyscallError::Blocked(Blocked {
-                condition: unsafe { SyscallCondition::consume_from_c(blocked.cond) },
-                restartable: blocked.restartable,
+            // SAFETY: XXX: We're assuming x.file points to a valid c::LegacyFile.
+            SyscallReturn::BlockFile(x) => Err(SyscallError::Blocked(Blocked {
+                condition: SyscallCondition::new(Trigger::from_legacy_file(x.file, x.state)),
+                restartable: x.restartable,
             })),
-            SyscallReturn::Native => Err(SyscallError::Native),
-        }
-    }
-}
+            // SAFETY: XXX: We're assuming x.file points to a valid c::LegacyFile.
+            SyscallReturn::BlockFileTimeout(x) => {
+                let mut condition =
+                    SyscallCondition::new(Trigger::from_legacy_file(x.file, x.state));
+                let timeout = EmulatedTime::from_c_emutime(x.timeout).unwrap();
+                condition.set_timeout(Some(timeout));
 
-impl From<SyscallResult> for SyscallReturn {
-    fn from(syscall_return: SyscallResult) -> Self {
-        match syscall_return {
-            Ok(r) => SyscallReturn::Done(SyscallReturnDone {
-                retval: r,
-                // N/A for non-error result (and non-EINTR result in particular)
-                restartable: false,
-            }),
-            Err(SyscallError::Failed(failed)) => SyscallReturn::Done(SyscallReturnDone {
-                retval: (-(i64::from(failed.errno))).into(),
-                restartable: failed.restartable,
-            }),
-            Err(SyscallError::Blocked(blocked)) => SyscallReturn::Block(SyscallReturnBlocked {
-                cond: blocked.condition.into_inner(),
-                restartable: blocked.restartable,
-            }),
-            Err(SyscallError::Native) => SyscallReturn::Native,
+                Err(SyscallError::Blocked(Blocked {
+                    condition,
+                    restartable: x.restartable,
+                }))
+            }
+            SyscallReturn::Native => Err(SyscallError::Native),
         }
     }
 }
@@ -250,13 +241,22 @@ impl SyscallError {
         })
     }
 
-    /// Returns the [condition](SyscallCondition) that the syscall is blocked on.
-    pub fn blocked_condition(&mut self) -> Option<&mut SyscallCondition> {
-        if let Self::Blocked(Blocked { condition, .. }) = self {
-            Some(condition)
-        } else {
-            None
+    /// Adds a timeout as a reason a pending syscall could become unblocked.
+    /// This call has no effect on Failed or Native error types.
+    pub fn with_timeout(mut self, unblock_time: EmulatedTime) -> Self {
+        if let Self::Blocked(x) = &mut self {
+            x.condition.set_timeout(Some(unblock_time));
         }
+        self
+    }
+
+    /// Holds the file open while the error is in a Blocked state.. This call
+    /// has no effect on Failed or Native error types.
+    pub fn with_ofile(mut self, ofile: OpenFile) -> Self {
+        if let Self::Blocked(x) = &mut self {
+            x.condition.set_active_file(ofile);
+        }
+        self
     }
 }
 
@@ -272,12 +272,25 @@ pub struct SyscallReturnDone {
 
 #[derive(Copy, Clone, Debug)]
 #[repr(C)]
-pub struct SyscallReturnBlocked {
-    pub cond: *mut c::SysCallCondition,
+pub struct SyscallReturnBlockedOnLegacyFile {
+    pub file: *mut c::LegacyFile,
+    pub state: FileState,
     // True if the syscall is restartable in the case that it was interrupted by
     // a signal. e.g. if the syscall was a `read` operation on a socket without
     // a configured timeout. See socket(7).
     pub restartable: bool,
+}
+
+#[derive(Copy, Clone, Debug)]
+#[repr(C)]
+pub struct SyscallReturnBlockedOnLegacyFileWithTimeout {
+    pub file: *mut c::LegacyFile,
+    pub state: FileState,
+    // True if the syscall is restartable in the case that it was interrupted by
+    // a signal. e.g. if the syscall was a `read` operation on a socket without
+    // a configured timeout. See socket(7).
+    pub restartable: bool,
+    pub timeout: c::CEmulatedTime,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -286,7 +299,8 @@ pub enum SyscallReturn {
     /// Done executing the syscall; ready to let the plugin thread resume.
     Done(SyscallReturnDone),
     /// We don't have the result yet.
-    Block(SyscallReturnBlocked),
+    BlockFile(SyscallReturnBlockedOnLegacyFile),
+    BlockFileTimeout(SyscallReturnBlockedOnLegacyFileWithTimeout),
     /// Direct plugin to make the syscall natively.
     Native,
 }
@@ -352,27 +366,36 @@ mod export {
     }
 
     #[unsafe(no_mangle)]
-    pub unsafe extern "C-unwind" fn syscallreturn_makeBlocked(
-        cond: *mut c::SysCallCondition,
+    pub unsafe extern "C-unwind" fn syscallreturn_makeBlockedOnLegacyFile(
+        file: *mut c::LegacyFile,
+        state: FileState,
         restartable: bool,
     ) -> SyscallReturn {
-        SyscallReturn::Block(SyscallReturnBlocked { cond, restartable })
+        SyscallReturn::BlockFile(SyscallReturnBlockedOnLegacyFile {
+            file,
+            state,
+            restartable,
+        })
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C-unwind" fn syscallreturn_makeBlockedOnLegacyFileWithTimeout(
+        file: *mut c::LegacyFile,
+        state: FileState,
+        restartable: bool,
+        timeout: c::CEmulatedTime,
+    ) -> SyscallReturn {
+        SyscallReturn::BlockFileTimeout(SyscallReturnBlockedOnLegacyFileWithTimeout {
+            file,
+            state,
+            restartable,
+            timeout,
+        })
     }
 
     #[unsafe(no_mangle)]
     pub unsafe extern "C-unwind" fn syscallreturn_makeNative() -> SyscallReturn {
         SyscallReturn::Native
-    }
-
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C-unwind" fn syscallreturn_blocked(
-        scr: *mut SyscallReturn,
-    ) -> *mut SyscallReturnBlocked {
-        let scr = unsafe { scr.as_mut().unwrap() };
-        let SyscallReturn::Block(b) = scr else {
-            panic!("Unexpected scr {scr:?}");
-        };
-        b
     }
 
     #[unsafe(no_mangle)]

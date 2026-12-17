@@ -8,24 +8,22 @@ use linux_api::fcntl::DescriptorFlags;
 use linux_api::mman::{MapFlags, ProtFlags};
 use linux_api::posix_types::Pid;
 use linux_api::sched::{Sched, SchedFlags, sched_attr};
-use linux_api::signal::stack_t;
+use linux_api::signal::{Signal, stack_t};
 use shadow_shim_helper_rs::HostId;
 use shadow_shim_helper_rs::explicit_drop::ExplicitDrop;
 use shadow_shim_helper_rs::rootedcell::rc::RootedRc;
 use shadow_shim_helper_rs::rootedcell::refcell::RootedRefCell;
 use shadow_shim_helper_rs::shim_shmem::{HostShmemProtected, ThreadShmem};
 use shadow_shim_helper_rs::syscall_types::{ForeignPtr, SyscallReg};
-use shadow_shim_helper_rs::util::SendPointer;
 use shadow_shmem::allocator::{ShMemBlock, shmalloc};
 
 use super::context::ProcessContext;
 use super::descriptor::descriptor_table::{DescriptorHandle, DescriptorTable};
 use super::host::Host;
-use super::managed_thread::{self, ManagedThread};
+use super::managed_thread::ManagedThread;
 use super::process::{Process, ProcessId};
 use crate::cshadow as c;
 use crate::host::descriptor::DropPosixRecordLocks;
-use crate::host::syscall::condition::{SyscallConditionRef, SyscallConditionRefMut};
 use crate::host::syscall::handler::SyscallHandler;
 use crate::utility::callback_queue::CallbackQueue;
 use crate::utility::{IsSend, ObjectCounter, syscall};
@@ -40,6 +38,16 @@ pub enum ResumeResult {
     ExitedThread(i32),
     /// The process has exited.
     ExitedProcess,
+}
+
+/// The reason why an attempt to interrupt a thread failed.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ThreadInterruptError {
+    /// The signal was blocked.
+    SignalBlocked,
+    /// The thread is not in an interruptable state, which usually means there
+    /// is no pending syscall that is blocking execution.
+    NotInterruptable,
 }
 
 /// A virtual Thread in Shadow. Currently a thin wrapper around the C Thread,
@@ -62,9 +70,6 @@ pub struct Thread {
     // any RootedRc members we could get rid of the requirement to explicitly
     // drop Thread.
     desc_table: Option<RootedRc<RootedRefCell<DescriptorTable>>>,
-    // TODO: convert to SyscallCondition (Rust wrapper for c::SysCallCondition).
-    // Non-trivial because SyscallCondition is currently not `Send`.
-    cond: Cell<SendPointer<c::SysCallCondition>>,
     /// The native, managed thread
     mthread: RefCell<ManagedThread>,
     _counter: ObjectCounter,
@@ -169,12 +174,6 @@ impl Thread {
             ));
         }
 
-        if let Some(c) = unsafe { self.cond.get_mut().ptr().as_mut() } {
-            unsafe { c::syscallcondition_cancel(c) };
-            unsafe { c::syscallcondition_unref(c) };
-        }
-        self.cond = Cell::new(unsafe { SendPointer::new(std::ptr::null_mut()) });
-
         self.id = new_tid;
     }
 
@@ -252,42 +251,6 @@ impl Thread {
     /// Typically this is true for the first thread created in a process.
     pub fn is_leader(&self) -> bool {
         self.id == self.process_id.into()
-    }
-
-    pub fn syscall_condition(&self) -> Option<SyscallConditionRef<'_>> {
-        // We check the for null explicitly here instead of using `as_mut` to
-        // construct and match an `Option<&mut c::SysCallCondition>`, since it's
-        // difficult to ensure we're not breaking any Rust aliasing rules when
-        // constructing a mutable reference.
-        let c = self.cond.get().ptr();
-        if c.is_null() {
-            None
-        } else {
-            Some(unsafe { SyscallConditionRef::borrow_from_c(c) })
-        }
-    }
-
-    pub fn syscall_condition_mut(&self) -> Option<SyscallConditionRefMut<'_>> {
-        // We can't safely use `as_mut` here, since that would construct a mutable reference,
-        // and we can't prove no other reference exists.
-        let c = self.cond.get().ptr();
-        if c.is_null() {
-            None
-        } else {
-            Some(unsafe { SyscallConditionRefMut::borrow_from_c(c) })
-        }
-    }
-
-    pub fn cleanup_syscall_condition(&self) {
-        if let Some(c) = unsafe {
-            self.cond
-                .replace(SendPointer::new(std::ptr::null_mut()))
-                .ptr()
-                .as_mut()
-        } {
-            unsafe { c::syscallcondition_cancel(c) };
-            unsafe { c::syscallcondition_unref(c) };
-        }
     }
 
     pub fn descriptor_table(&self) -> &RootedRc<RootedRefCell<DescriptorTable>> {
@@ -484,7 +447,6 @@ impl Thread {
                 host.root(),
                 SyscallHandler::new(host.id(), pid, tid, host.params.use_syscall_counters),
             ),
-            cond: Cell::new(unsafe { SendPointer::new(std::ptr::null_mut()) }),
             id: tid,
             host_id: host.id(),
             process_id: pid,
@@ -517,46 +479,44 @@ impl Thread {
     }
 
     pub fn resume(&self, ctx: &ProcessContext) -> ResumeResult {
-        // Ensure the condition isn't triggered again, but don't clear it yet.
-        // Syscall handler can still access.
-        if let Some(c) = unsafe { self.cond.get().ptr().as_mut() } {
-            unsafe { c::syscallcondition_cancel(c) };
-        }
-
         let mut syscall_handler = self.syscallhandler.borrow_mut(ctx.host.root());
 
-        let res = self
-            .mthread
+        self.mthread
             .borrow()
-            .resume(&ctx.with_thread(self), &mut syscall_handler);
+            .resume(&ctx.with_thread(self), &mut syscall_handler)
+    }
 
-        // Now we're done with old condition.
-        if let Some(c) = unsafe {
-            self.cond
-                .replace(SendPointer::new(std::ptr::null_mut()))
-                .ptr()
-                .as_mut()
-        } {
-            unsafe { c::syscallcondition_unref(c) };
+    pub fn interrupt_with_signal(
+        &self,
+        host: &Host,
+        signal: Signal,
+    ) -> Result<(), ThreadInterruptError> {
+        {
+            let thread_shmem = self.shmem();
+            let host_lock = host.shim_shmem_lock_borrow().unwrap();
+            let thread_shmem_protected = thread_shmem.protected.borrow(&host_lock.root);
+            let blocked_signals = thread_shmem_protected.blocked_signals;
+            if blocked_signals.has(signal) {
+                return Err(ThreadInterruptError::SignalBlocked);
+            }
         }
 
-        match res {
-            managed_thread::ResumeResult::Blocked(cond) => {
-                // Wait on new condition.
-                let cond = cond.into_inner();
-                self.cond.set(unsafe { SendPointer::new(cond) });
-                if let Some(cond) = unsafe { cond.as_mut() } {
-                    unsafe { c::syscallcondition_waitNonblock(cond, ctx.host, ctx.process, self) }
-                }
-                ResumeResult::Blocked
-            }
-            managed_thread::ResumeResult::ExitedThread(c) => ResumeResult::ExitedThread(c),
-            managed_thread::ResumeResult::ExitedProcess => ResumeResult::ExitedProcess,
+        // Check if we can interrupt a pending syscall.
+        if self
+            .syscallhandler
+            .borrow_mut(host.root())
+            .interrupt_with_signal(host, signal)
+        {
+            Ok(())
+        } else {
+            Err(ThreadInterruptError::NotInterruptable)
         }
     }
 
-    pub fn handle_process_exit(&self) {
-        self.cleanup_syscall_condition();
+    pub fn handle_process_exit(&self, host: &Host) {
+        self.syscallhandler
+            .borrow_mut(host.root())
+            .handle_process_exit();
         self.mthread.borrow().handle_process_exit();
     }
 
@@ -600,15 +560,6 @@ impl Thread {
                 .pending_signals;
 
         !(pending_signals & unblocked_signals).is_empty()
-    }
-}
-
-impl Drop for Thread {
-    fn drop(&mut self) {
-        if let Some(c) = unsafe { self.cond.get_mut().ptr().as_mut() } {
-            unsafe { c::syscallcondition_cancel(c) };
-            unsafe { c::syscallcondition_unref(c) };
-        }
     }
 }
 
@@ -750,12 +701,6 @@ mod export {
             std::ptr::from_ref(host)
         })
         .unwrap()
-    }
-
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C-unwind" fn thread_clearSysCallCondition(thread: *const Thread) {
-        let thread = unsafe { thread.as_ref().unwrap() };
-        thread.cleanup_syscall_condition();
     }
 
     /// Returns true iff there is an unblocked, unignored signal pending for this

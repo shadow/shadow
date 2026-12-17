@@ -27,9 +27,8 @@ impl SyscallHandler {
         // if we were previously blocked, get the active file from the last syscall handler
         // invocation since it may no longer exist in the descriptor table
         let file = ctx
-            .objs
-            .thread
-            .syscall_condition()
+            .pending_cond
+            .as_ref()
             // if this was for a C descriptor, then there won't be an active file object
             .and_then(|x| x.active_file().cloned());
 
@@ -58,17 +57,9 @@ impl SyscallHandler {
         };
         assert_eq!(iovs.len(), iov_count);
 
-        let mut result = Self::readv_helper(ctx, file.inner_file(), &iovs, None, 0);
-
-        // if the syscall will block, keep the file open until the syscall restarts
-        if let Some(err) = result.as_mut().err()
-            && let Some(cond) = err.blocked_condition()
-        {
-            cond.set_active_file(file);
-        }
-
-        let bytes_read = result?;
-        Ok(bytes_read)
+        Self::readv_helper(ctx, file.inner_file(), &iovs, None, 0)
+            // if the syscall will block, keep the file open until the syscall restarts
+            .map_err(|e| e.with_ofile(file))
     }
 
     log_syscall!(
@@ -95,9 +86,8 @@ impl SyscallHandler {
         // if we were previously blocked, get the active file from the last syscall handler
         // invocation since it may no longer exist in the descriptor table
         let file = ctx
-            .objs
-            .thread
-            .syscall_condition()
+            .pending_cond
+            .as_ref()
             // if this was for a C descriptor, then there won't be an active file object
             .and_then(|x| x.active_file().cloned());
 
@@ -131,17 +121,9 @@ impl SyscallHandler {
         };
         assert_eq!(iovs.len(), iov_count);
 
-        let mut result = Self::readv_helper(ctx, file.inner_file(), &iovs, Some(offset), 0);
-
-        // if the syscall will block, keep the file open until the syscall restarts
-        if let Some(err) = result.as_mut().err()
-            && let Some(cond) = err.blocked_condition()
-        {
-            cond.set_active_file(file);
-        }
-
-        let bytes_read = result?;
-        Ok(bytes_read)
+        Self::readv_helper(ctx, file.inner_file(), &iovs, Some(offset), 0)
+            // if the syscall will block, keep the file open until the syscall restarts
+            .map_err(|e| e.with_ofile(file))
     }
 
     log_syscall!(
@@ -170,9 +152,8 @@ impl SyscallHandler {
         // if we were previously blocked, get the active file from the last syscall handler
         // invocation since it may no longer exist in the descriptor table
         let file = ctx
-            .objs
-            .thread
-            .syscall_condition()
+            .pending_cond
+            .as_ref()
             // if this was for a C descriptor, then there won't be an active file object
             .and_then(|x| x.active_file().cloned());
 
@@ -212,17 +193,9 @@ impl SyscallHandler {
         };
         assert_eq!(iovs.len(), iov_count);
 
-        let mut result = Self::readv_helper(ctx, file.inner_file(), &iovs, offset, flags);
-
-        // if the syscall will block, keep the file open until the syscall restarts
-        if let Some(err) = result.as_mut().err()
-            && let Some(cond) = err.blocked_condition()
-        {
-            cond.set_active_file(file);
-        }
-
-        let bytes_read = result?;
-        Ok(bytes_read)
+        Self::readv_helper(ctx, file.inner_file(), &iovs, offset, flags)
+            // if the syscall will block, keep the file open until the syscall restarts
+            .map_err(|e| e.with_ofile(file))
     }
 
     pub fn readv_helper(
@@ -314,9 +287,8 @@ impl SyscallHandler {
         // if we were previously blocked, get the active file from the last syscall handler
         // invocation since it may no longer exist in the descriptor table
         let file = ctx
-            .objs
-            .thread
-            .syscall_condition()
+            .pending_cond
+            .as_ref()
             // if this was for a C descriptor, then there won't be an active file object
             .and_then(|x| x.active_file().cloned());
 
@@ -337,17 +309,9 @@ impl SyscallHandler {
             }
         };
 
-        let mut result = Self::writev_helper(ctx, file.inner_file(), iov_ptr, iov_count, None, 0);
-
-        // if the syscall will block, keep the file open until the syscall restarts
-        if let Some(err) = result.as_mut().err()
-            && let Some(cond) = err.blocked_condition()
-        {
-            cond.set_active_file(file);
-        }
-
-        let bytes_written = result?;
-        Ok(bytes_written)
+        Self::writev_helper(ctx, file.inner_file(), iov_ptr, iov_count, None, 0)
+            // if the syscall will block, keep the file open until the syscall restarts
+            .map_err(|e| e.with_ofile(file))
     }
 
     log_syscall!(
@@ -374,9 +338,8 @@ impl SyscallHandler {
         // if we were previously blocked, get the active file from the last syscall handler
         // invocation since it may no longer exist in the descriptor table
         let file = ctx
-            .objs
-            .thread
-            .syscall_condition()
+            .pending_cond
+            .as_ref()
             // if this was for a C descriptor, then there won't be an active file object
             .and_then(|x| x.active_file().cloned());
 
@@ -402,18 +365,9 @@ impl SyscallHandler {
             return Err(Errno::EINVAL.into());
         }
 
-        let mut result =
-            Self::writev_helper(ctx, file.inner_file(), iov_ptr, iov_count, Some(offset), 0);
-
-        // if the syscall will block, keep the file open until the syscall restarts
-        if let Some(err) = result.as_mut().err()
-            && let Some(cond) = err.blocked_condition()
-        {
-            cond.set_active_file(file);
-        }
-
-        let bytes_written = result?;
-        Ok(bytes_written)
+        Self::writev_helper(ctx, file.inner_file(), iov_ptr, iov_count, Some(offset), 0)
+            // if the syscall will block, keep the file open until the syscall restarts
+            .map_err(|e| e.with_ofile(file))
     }
 
     log_syscall!(
@@ -442,9 +396,8 @@ impl SyscallHandler {
         // if we were previously blocked, get the active file from the last syscall handler
         // invocation since it may no longer exist in the descriptor table
         let file = ctx
-            .objs
-            .thread
-            .syscall_condition()
+            .pending_cond
+            .as_ref()
             // if this was for a C descriptor, then there won't be an active file object
             .and_then(|x| x.active_file().cloned());
 
@@ -476,18 +429,9 @@ impl SyscallHandler {
             return Err(Errno::EINVAL.into());
         }
 
-        let mut result =
-            Self::writev_helper(ctx, file.inner_file(), iov_ptr, iov_count, offset, flags);
-
-        // if the syscall will block, keep the file open until the syscall restarts
-        if let Some(err) = result.as_mut().err()
-            && let Some(cond) = err.blocked_condition()
-        {
-            cond.set_active_file(file);
-        }
-
-        let bytes_written = result?;
-        Ok(bytes_written)
+        Self::writev_helper(ctx, file.inner_file(), iov_ptr, iov_count, offset, flags)
+            // if the syscall will block, keep the file open until the syscall restarts
+            .map_err(|e| e.with_ofile(file))
     }
 
     fn writev_helper(

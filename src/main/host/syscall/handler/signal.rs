@@ -12,7 +12,7 @@ use crate::host::descriptor::socket::inet::InetSocket;
 use crate::host::descriptor::socket::unix::UnixSocketType;
 use crate::host::process::Process;
 use crate::host::syscall::handler::{SyscallContext, SyscallHandler, ThreadContext};
-use crate::host::thread::Thread;
+use crate::host::thread::{Thread, ThreadInterruptError};
 
 impl SyscallHandler {
     log_syscall!(
@@ -183,8 +183,9 @@ impl SyscallHandler {
     fn signal_thread_with_info(objs: &ThreadContext, target_thread: &Thread, siginfo: &siginfo_t) {
         let signal = siginfo.signal().unwrap();
 
-        // need to scope the shmem lock since `wakeup_for_signal` below takes its own shmem lock
-        let mut cond = {
+        // We need to scope the shmem lock since the
+        // `Thread::interrupt_with_signal` call below takes its own shmem lock.
+        {
             let shmem_lock = &*objs.host.shim_shmem_lock_borrow().unwrap();
 
             let target_process = objs
@@ -223,34 +224,26 @@ impl SyscallHandler {
 
             thread_protected.pending_signals.add(signal);
             thread_protected.set_pending_standard_siginfo(signal, siginfo);
-
-            if objs.thread.id() == target_thread.id() {
-                // Target is the current thread. It'll be handled synchronously when the current
-                // syscall returns (if it's unblocked).
-                return;
-            }
-
-            if thread_protected.blocked_signals.has(signal) {
-                // Target thread has the signal blocked. We'll leave it pending, but no need to
-                // schedule an event to process the signal. It'll get processed synchronously when
-                // the thread executes a syscall that would unblock the signal.
-                return;
-            }
-
-            let Some(cond) = target_thread.syscall_condition_mut() else {
-                // We may be able to get here if a thread is signalled before it runs for the first
-                // time. Just return; the signal will be delivered when the thread runs.
-                return;
-            };
-
-            cond
         };
 
-        let was_scheduled = cond.wakeup_for_signal(objs.host, signal);
+        if objs.thread.id() == target_thread.id() {
+            // Target is the current thread. It'll be handled synchronously when the current
+            // syscall returns (if it's unblocked).
+            return;
+        }
 
-        // it won't be scheduled if the signal is blocked, but we previously checked if the signal
-        // was blocked above
-        assert!(was_scheduled);
+        match target_thread.interrupt_with_signal(objs.host, signal) {
+            Ok(()) => {}
+            // Target thread has the signal blocked. We'll leave it pending, but
+            // no need to schedule an event to process the signal. It'll get
+            // processed synchronously when the thread executes a syscall that
+            // would unblock the signal.
+            Err(ThreadInterruptError::SignalBlocked) => {}
+            // We may be able to get here if a thread is signalled before it
+            // runs for the first time. Just return; the signal will be
+            // delivered when the thread runs.
+            Err(ThreadInterruptError::NotInterruptable) => {}
+        }
     }
 
     /// Whether Linux raises SIGPIPE when a write to `file` fails with `EPIPE`.

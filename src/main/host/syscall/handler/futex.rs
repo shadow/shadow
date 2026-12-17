@@ -149,7 +149,7 @@ impl SyscallHandler {
         let futex_val = mem.read(ptr)?;
 
         log::trace!("Futex value is {futex_val}, expected value is {expected_val}");
-        if !ctx.handler.is_blocked() && futex_val != expected_val {
+        if !ctx.was_pending() && futex_val != expected_val {
             log::trace!("Futex values don't match, try again later");
             return Err(Errno::EAGAIN.into());
         }
@@ -161,13 +161,13 @@ impl SyscallHandler {
         let mut table = ctx.objs.host.futextable_borrow_mut();
         let futex = table.get(ptr);
 
-        if ctx.handler.is_blocked() {
+        if ctx.was_pending() {
             let futex = futex.expect("syscall was blocked, but there wasn't an existing futex");
 
             let result;
 
             // we already blocked on wait, so this is either a timeout or wakeup
-            if timeout.is_some() && ctx.handler.did_listen_timeout_expire() {
+            if timeout.is_some() && ctx.did_timeout_expire() {
                 // timeout while waiting for a wakeup
                 log::trace!("Futex {ptr:p} timeout out while waiting");
                 result = Err(Errno::ETIMEDOUT);
@@ -215,7 +215,9 @@ impl SyscallHandler {
             "Futex blocking for wakeup {} timeout",
             if timeout.is_some() { "with" } else { "without" },
         );
-        let mut rv = SyscallError::new_blocked_on_futex(futex, /* restartable= */ true);
+
+        let rv = SyscallError::new_blocked_on_futex(futex, /* restartable= */ true);
+
         if let Some(timeout) = timeout {
             let now = Worker::current_time().unwrap();
             let timeout = match timeout_type {
@@ -226,10 +228,10 @@ impl SyscallHandler {
             // handle if the timeout has already expired
             let timeout = std::cmp::max(timeout, now);
 
-            rv.blocked_condition().unwrap().set_timeout(Some(timeout));
+            Err(rv.with_timeout(timeout))
+        } else {
+            Err(rv)
         }
-
-        Err(rv)
     }
 
     log_syscall!(

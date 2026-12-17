@@ -383,7 +383,7 @@ impl SyscallHandler {
 
         // Return immediately if we were already blocked for a while and still have no events.
         // Condition will only exist after a wakeup.
-        if let Some(cond) = ctx.objs.thread.syscall_condition()
+        if let Some(cond) = &ctx.pending_cond
             && let Some(abs_timeout) = cond.timeout()
             && Worker::current_time().unwrap() >= abs_timeout
         {
@@ -411,18 +411,16 @@ impl SyscallHandler {
         log::trace!("No events are ready on epoll {epfd} and we need to block");
 
         // Block on epoll state; an epoll descriptor is readable when it has events.
-        let mut rv = SyscallError::new_blocked_on_file(
-            File::Epoll(Arc::clone(epoll)),
-            FileState::READABLE,
-            /* restartable= */ false,
-        );
+        let file = File::Epoll(Arc::clone(epoll));
+        let restartable = file.borrow().supports_sa_restart();
+        let rv = SyscallError::new_blocked_on_file(file, FileState::READABLE, restartable);
 
         // Set timeout, if provided.
-        if abs_timeout_opt.is_some() {
-            rv.blocked_condition().unwrap().set_timeout(abs_timeout_opt);
+        if let Some(abs_timeout) = abs_timeout_opt {
+            Err(rv.with_timeout(abs_timeout))
+        } else {
+            Err(rv)
         }
-
-        Err(rv)
     }
 }
 
