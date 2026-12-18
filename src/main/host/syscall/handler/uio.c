@@ -114,6 +114,11 @@ static SyscallReturn _syscallhandler_readvHelper(SyscallHandler* sys, int fd,
     /* Some logic depends on the descriptor type. */
     LegacyFileType dType = legacyfile_getType(desc);
 
+    /* We only use this legacy handler for legacy regular files. */
+    if (dType != DT_FILE) {
+        panic("Should have handled this in the rust syscall handler");
+    }
+
     ssize_t result = 0;
 
     /* Now we can perform the read operations. */
@@ -131,42 +136,21 @@ static SyscallReturn _syscallhandler_readvHelper(SyscallHandler* sys, int fd,
             continue;
         }
 
-        switch (dType) {
-            case DT_FILE: {
-                off_t thisOffset = offset;
+        off_t thisOffset = offset;
 
-                if (doPreadv) {
-                    thisOffset += totalBytesWritten;
-                }
-
-                SyscallReturn scr =
-                    _syscallhandler_readHelper(sys, fd, bufPtr, bufSize, thisOffset, doPreadv);
-
-                switch (scr.tag) {
-                    case SYSCALL_RETURN_DONE: {
-                        result = syscallreturn_done(&scr)->retval.as_i64;
-                        break;
-                    }
-                    case SYSCALL_RETURN_BLOCK_FILE: 
-                    case SYSCALL_RETURN_BLOCK_FILE_TIMEOUT: {
-                        // assume that there was no timer, and that we're blocked on this socket
-                        result = -EWOULDBLOCK;
-                        break;
-                    }
-                    case SYSCALL_RETURN_NATIVE: {
-                        panic("recv() returned SYSCALL_NATIVE");
-                    }
-                }
-
-                break;
-            }
-            case DT_EPOLL:
-            default: {
-                warning("readv() not yet implemented for descriptor type %i", (int)dType);
-                result = -ENOTSUP;
-                break;
-            }
+        if (doPreadv) {
+            thisOffset += totalBytesWritten;
         }
+
+        SyscallReturn scr =
+            _syscallhandler_readHelper(sys, fd, bufPtr, bufSize, thisOffset, doPreadv);
+
+        // Legacy regular files do not block.
+        if (scr.tag != SYSCALL_RETURN_DONE) {
+            panic("Legacy result file should not block");
+        }
+
+        result = syscallreturn_done(&scr)->retval.as_i64;
 
         if (result > 0) {
             totalBytesWritten += (size_t)result;
@@ -174,26 +158,14 @@ static SyscallReturn _syscallhandler_readvHelper(SyscallHandler* sys, int fd,
             break;
         }
     }
-    if (result >= 0 || (result == -EWOULDBLOCK && totalBytesWritten > 0)) {
+
+    if (result >= 0) {
         result = totalBytesWritten;
     }
 
     free(iov);
 
-    if (result == -EWOULDBLOCK && !(legacyfile_getFileStatusFlags(desc) & O_NONBLOCK)) {
-        /* Blocking for file io will lock up the plugin because we don't
-         * yet have a way to wait on file descriptors. */
-        if (dType == DT_FILE) {
-            error("Indefinitely blocking a readv of vector length %lu on "
-                  "file %i at offset %li",
-                  iovlen, fd, offset);
-        }
-
-        /* We need to block until the descriptor is ready to read. */
-        return syscallreturn_makeBlockedOnLegacyFile(
-            desc, FileState_READABLE, legacyfile_supportsSaRestart(desc));
-    }
-
+    utility_alwaysAssert(result != -EWOULDBLOCK);
     return syscallreturn_makeDoneI64(result);
 }
 
@@ -234,6 +206,11 @@ static SyscallReturn _syscallhandler_writevHelper(SyscallHandler* sys, int fd,
     /* Some logic depends on the descriptor type. */
     LegacyFileType dType = legacyfile_getType(desc);
 
+    /* We only use this legacy handler for legacy regular files. */
+    if (dType != DT_FILE) {
+        panic("Should have handled this in the rust syscall handler");
+    }
+
     ssize_t result = 0;
 
     /* Now we can perform the write operations. */
@@ -251,42 +228,21 @@ static SyscallReturn _syscallhandler_writevHelper(SyscallHandler* sys, int fd,
             continue;
         }
 
-        switch (dType) {
-            case DT_FILE: {
-                off_t thisOffset = offset;
+        off_t thisOffset = offset;
 
-                if (doPwritev) {
-                    thisOffset += totalBytesWritten;
-                }
-
-                SyscallReturn scr =
-                    _syscallhandler_writeHelper(sys, fd, bufPtr, bufSize, thisOffset, doPwritev);
-
-                switch (scr.tag) {
-                    case SYSCALL_RETURN_DONE: {
-                        result = syscallreturn_done(&scr)->retval.as_i64;
-                        break;
-                    }
-                    case SYSCALL_RETURN_BLOCK_FILE:
-                    case SYSCALL_RETURN_BLOCK_FILE_TIMEOUT: {
-                        // assume that there was no timer, and that we're blocked on this socket
-                        result = -EWOULDBLOCK;
-                        break;
-                    }
-                    case SYSCALL_RETURN_NATIVE: {
-                        panic("send() returned SYSCALL_NATIVE");
-                    }
-                }
-
-                break;
-            }
-            case DT_EPOLL:
-            default: {
-                warning("writev() not yet implemented for descriptor type %i", (int)dType);
-                result = -ENOTSUP;
-                break;
-            }
+        if (doPwritev) {
+            thisOffset += totalBytesWritten;
         }
+
+        SyscallReturn scr =
+            _syscallhandler_writeHelper(sys, fd, bufPtr, bufSize, thisOffset, doPwritev);
+
+        // Legacy regular files do not block.
+        if (scr.tag != SYSCALL_RETURN_DONE) {
+            panic("Legacy result file should not block");
+        }
+
+        result = syscallreturn_done(&scr)->retval.as_i64;
 
         if (result > 0) {
             totalBytesWritten += (size_t)result;
@@ -294,26 +250,14 @@ static SyscallReturn _syscallhandler_writevHelper(SyscallHandler* sys, int fd,
             break;
         }
     }
-    if (result >= 0 || (result == -EWOULDBLOCK && totalBytesWritten > 0)) {
+
+    if (result >= 0) {
         result = totalBytesWritten;
     }
 
     free(iov);
 
-    if (result == -EWOULDBLOCK && !(legacyfile_getFileStatusFlags(desc) & O_NONBLOCK)) {
-        /* Blocking for file io will lock up the plugin because we don't
-         * yet have a way to wait on file descriptors. */
-        if (dType == DT_FILE) {
-            error("Indefinitely blocking a writev of vector length %lu on "
-                  "file %i at offset %li",
-                  iovlen, fd, offset);
-        }
-
-        /* We need to block until the descriptor is ready to write. */
-        return syscallreturn_makeBlockedOnLegacyFile(
-            desc, FileState_WRITABLE, legacyfile_supportsSaRestart(desc));
-    }
-
+    utility_alwaysAssert(result != -EWOULDBLOCK);
     return syscallreturn_makeDoneI64(result);
 }
 
