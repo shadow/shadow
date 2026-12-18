@@ -12,6 +12,8 @@ MAJOR changes (breaking):
 
 MINOR changes (backwards-compatible):
 
+* Support the `mlock` and `munlock` syscalls by running them natively. The .NET runtime
+  needs `mlock` to start when `membarrier` isn't available.
 * Added a "long" option for the `experimental.strace_logging_mode` configuration option.
 * The experimental command-line option `--use-memory-manager` (experimental
   config option `use_memory_manager`) has been removed. This was a complex
