@@ -252,7 +252,8 @@ impl SyscallHandler {
             });
 
         // if the syscall would block and it's a blocking descriptor
-        if result == Err(Errno::EWOULDBLOCK.into()) && !file_status.contains(FileStatus::O_NONBLOCK)
+        if matches!(&result, Err(e) if e.has_errno(Errno::EWOULDBLOCK))
+            && !file_status.contains(FileStatus::O_NONBLOCK)
         {
             // TODO: should we block on the READABLE, HUP, and RDHUP states?
             // https://github.com/shadow/shadow/issues/2181
@@ -491,7 +492,10 @@ impl SyscallHandler {
                 Socket::sendmsg(socket, args, &mut mem, &net_ns, &mut *rng, cb_queue)
             });
 
-            if result == Err(Errno::EPIPE.into()) && !nosignal && Self::file_raises_sigpipe(file) {
+            if matches!(&result, Err(e) if e.has_errno(Errno::EPIPE))
+                && !nosignal
+                && Self::file_raises_sigpipe(file)
+            {
                 Self::raise_sigpipe(ctx.objs);
             }
 
@@ -512,12 +516,16 @@ impl SyscallHandler {
                 )
             });
 
-        if result == Err(Errno::EPIPE.into()) && !nosignal && Self::file_raises_sigpipe(file) {
+        if matches!(&result, Err(e) if e.has_errno(Errno::EPIPE))
+            && !nosignal
+            && Self::file_raises_sigpipe(file)
+        {
             Self::raise_sigpipe(ctx.objs);
         }
 
         // if the syscall would block and it's a blocking descriptor
-        if result == Err(Errno::EWOULDBLOCK.into()) && !file_status.contains(FileStatus::O_NONBLOCK)
+        if matches!(&result, Err(e) if e.has_errno(Errno::EWOULDBLOCK))
+            && !file_status.contains(FileStatus::O_NONBLOCK)
         {
             // TODO: should we block on the WRITABLE and HUP states?
             // https://github.com/shadow/shadow/issues/2181

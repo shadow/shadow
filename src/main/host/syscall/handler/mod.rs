@@ -254,7 +254,7 @@ impl SyscallHandler {
             );
         }
 
-        if !matches!(rv, Err(SyscallError::Blocked(_))) {
+        if !matches!(rv, Err(SyscallError::Blocked { .. })) {
             // the syscall completed, count it and the cumulative time to complete it
             self.num_syscalls += 1;
 
@@ -268,12 +268,11 @@ impl SyscallHandler {
         if log::log_enabled!(log::Level::Trace) {
             let rv_formatted = match &rv {
                 Ok(reg) => format!("{}", i64::from(*reg)),
-                Err(SyscallError::Failed(failed)) => {
-                    let errno = failed.errno;
+                Err(SyscallError::Failed { errno, .. }) => {
                     format!("{} ({errno})", errno.to_negated_i64())
                 }
                 Err(SyscallError::Native) => "<native>".to_string(),
-                Err(SyscallError::Blocked(_)) => "<blocked>".to_string(),
+                Err(SyscallError::Blocked { .. }) => "<blocked>".to_string(),
             };
 
             log::trace!(
@@ -308,7 +307,7 @@ impl SyscallHandler {
         // call will return a success  status  (normally,  the  number of bytes
         // transferred)."
 
-        if let Err(SyscallError::Blocked(ref blocked)) = rv {
+        if let Err(SyscallError::Blocked { restartable, .. }) = &rv {
             // The syscall wants to block, but is there a signal pending?
             let is_unblocked_signal_pending = ctx
                 .thread
@@ -316,21 +315,21 @@ impl SyscallHandler {
 
             if is_unblocked_signal_pending {
                 // return EINTR instead
-                rv = Err(SyscallError::new_interrupted(blocked.restartable));
+                rv = Err(SyscallError::new_interrupted(*restartable));
             }
         }
 
         let status = match rv {
             // Restartable is N/A for non-error result (and non-EINTR result in particular).
             Ok(reg) => SyscallStatus::Complete(reg, false),
-            Err(SyscallError::Failed(x)) => {
-                let reg = SyscallReg::from(-(i64::from(x.errno)));
-                SyscallStatus::Complete(reg, x.restartable)
+            Err(SyscallError::Failed { errno, restartable }) => {
+                let reg = SyscallReg::from(-(i64::from(errno)));
+                SyscallStatus::Complete(reg, restartable)
             }
-            Err(SyscallError::Blocked(x)) => {
+            Err(SyscallError::Blocked { condition, .. }) => {
                 // We do not need to defer the result in this case.
-                x.condition.wait(ctx.host, ctx.process, ctx.thread);
-                self.state = State::Pending(syscall_num, x.condition);
+                condition.wait(ctx.host, ctx.process, ctx.thread);
+                self.state = State::Pending(syscall_num, condition);
                 return SyscallStatus::Pending;
             }
             Err(SyscallError::Native) => SyscallStatus::DoNative,

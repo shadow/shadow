@@ -252,7 +252,7 @@ impl SyscallHandler {
             Socket::sendmsg(socket, args, &mut mem, &net_ns, &mut *rng, cb_queue)
         });
 
-        if result == Err(Errno::EPIPE.into())
+        if matches!(&result, Err(e) if e.has_errno(Errno::EPIPE))
             && !MsgFlags::from_bits_retain(flags).contains(MsgFlags::MSG_NOSIGNAL)
             && Self::file_raises_sigpipe(file.inner_file())
         {
@@ -322,7 +322,7 @@ impl SyscallHandler {
             Socket::sendmsg(socket, args, &mut mem, &net_ns, &mut *rng, cb_queue)
         });
 
-        if result == Err(Errno::EPIPE.into())
+        if matches!(&result, Err(e) if e.has_errno(Errno::EPIPE))
             && !MsgFlags::from_bits_retain(flags).contains(MsgFlags::MSG_NOSIGNAL)
             && Self::file_raises_sigpipe(file.inner_file())
         {
@@ -732,7 +732,7 @@ impl SyscallHandler {
         let file_status = socket.borrow().status();
 
         // if the syscall would block and it's a blocking descriptor
-        if result.as_ref().err() == Some(&Errno::EWOULDBLOCK.into())
+        if matches!(&result, Err(e) if e.has_errno(Errno::EWOULDBLOCK))
             && !file_status.contains(FileStatus::O_NONBLOCK)
         {
             return Err(SyscallError::new_blocked_on_file(
