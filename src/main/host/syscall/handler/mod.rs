@@ -18,6 +18,7 @@ use crate::core::worker::Worker;
 use crate::cshadow as c;
 use crate::host::context::ThreadContext;
 use crate::host::descriptor::Descriptor;
+use crate::host::descriptor::OpenFile;
 use crate::host::descriptor::descriptor_table::{DescriptorHandle, DescriptorTable};
 use crate::host::host::Host;
 use crate::host::process::ProcessId;
@@ -821,11 +822,21 @@ impl<'a, 'b> SyscallContext<'a, 'b> {
     /// the pending condition had a timeout, and the timeout time is before or
     /// at the current time.
     pub fn did_timeout_expire(&self) -> bool {
-        self.pending_cond
-            .as_ref()
-            .and_then(|x| x.timeout())
+        self.pending_timeout()
             .map(|timeout| Worker::current_time().unwrap() >= timeout)
             .unwrap_or(false)
+    }
+
+    pub fn pending_timeout(&self) -> Option<EmulatedTime> {
+        self.pending_cond
+            .as_ref()
+            .and_then(|cond| cond.timeout())
+    }
+
+    pub fn pending_file(&self) -> Option<OpenFile> {
+        self.pending_cond
+            .as_ref()
+            .and_then(|cond| cond.active_file().cloned())
     }
 }
 
