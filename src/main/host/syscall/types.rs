@@ -136,13 +136,19 @@ pub enum SyscallError {
     /// Completion of the syscall is pending some event, e.g., i/o on a socket.
     Blocked {
         /// Holds the events that need to occur to complete the syscall.
-        condition: SyscallCondition,
+        wakeup: SyscallWakeupMechanism,
         /// Specifies if the syscall is restartable in case signal causes an
         /// interrupt error.
         restartable: bool,
     },
     /// The syscall should be run natively in the managed thread.
     Native,
+}
+
+/// Temporary enum while we migrate to a Rust wakeup mechanism.
+#[derive(Debug)]
+pub enum SyscallWakeupMechanism {
+    Legacy(SyscallCondition),
 }
 
 pub type SyscallResult = Result<SyscallReg, SyscallError>;
@@ -161,7 +167,9 @@ impl From<SyscallReturn> for SyscallResult {
             }
             // SAFETY: XXX: We're assuming x.file points to a valid c::LegacyFile.
             SyscallReturn::BlockFile(x) => Err(SyscallError::Blocked {
-                condition: SyscallCondition::new(Trigger::from_legacy_file(x.file, x.state)),
+                wakeup: SyscallWakeupMechanism::Legacy(SyscallCondition::new(
+                    Trigger::from_legacy_file(x.file, x.state),
+                )),
                 restartable: x.restartable,
             }),
             // SAFETY: XXX: We're assuming x.file points to a valid c::LegacyFile.
@@ -172,7 +180,7 @@ impl From<SyscallReturn> for SyscallResult {
                 condition.set_timeout(Some(timeout));
 
                 Err(SyscallError::Blocked {
-                    condition,
+                    wakeup: SyscallWakeupMechanism::Legacy(condition),
                     restartable: x.restartable,
                 })
             }
@@ -211,28 +219,34 @@ impl From<std::io::Error> for SyscallError {
 impl SyscallError {
     pub fn new_blocked_on_file(file: File, state: FileState, restartable: bool) -> Self {
         Self::Blocked {
-            condition: SyscallCondition::new(Trigger::from_file(file, state)),
+            wakeup: SyscallWakeupMechanism::Legacy(SyscallCondition::new(Trigger::from_file(
+                file, state,
+            ))),
             restartable,
         }
     }
 
     pub fn new_blocked_on_child(restartable: bool) -> Self {
         Self::Blocked {
-            condition: SyscallCondition::new(Trigger::child()),
+            wakeup: SyscallWakeupMechanism::Legacy(SyscallCondition::new(Trigger::child())),
             restartable,
         }
     }
 
     pub fn new_blocked_on_futex(futex: FutexRef, restartable: bool) -> Self {
         Self::Blocked {
-            condition: SyscallCondition::new(Trigger::from_futex(futex)),
+            wakeup: SyscallWakeupMechanism::Legacy(SyscallCondition::new(Trigger::from_futex(
+                futex,
+            ))),
             restartable,
         }
     }
 
     pub fn new_blocked_until(unblock_time: EmulatedTime, restartable: bool) -> Self {
         Self::Blocked {
-            condition: SyscallCondition::new_from_wakeup_time(unblock_time),
+            wakeup: SyscallWakeupMechanism::Legacy(SyscallCondition::new_from_wakeup_time(
+                unblock_time,
+            )),
             restartable,
         }
     }
@@ -247,8 +261,10 @@ impl SyscallError {
     /// Adds a timeout as a reason a pending syscall could become unblocked.
     /// This call has no effect on Failed or Native error types.
     pub fn with_timeout(mut self, unblock_time: EmulatedTime) -> Self {
-        if let Self::Blocked { condition, .. } = &mut self {
-            condition.set_timeout(Some(unblock_time));
+        if let Self::Blocked { wakeup, .. } = &mut self {
+            match wakeup {
+                SyscallWakeupMechanism::Legacy(cond) => cond.set_timeout(Some(unblock_time)),
+            }
         }
         self
     }
@@ -256,8 +272,10 @@ impl SyscallError {
     /// Holds the file open while the error is in a Blocked state.. This call
     /// has no effect on Failed or Native error types.
     pub fn with_ofile(mut self, ofile: OpenFile) -> Self {
-        if let Self::Blocked { condition, .. } = &mut self {
-            condition.set_active_file(ofile);
+        if let Self::Blocked { wakeup, .. } = &mut self {
+            match wakeup {
+                SyscallWakeupMechanism::Legacy(cond) => cond.set_active_file(ofile),
+            }
         }
         self
     }

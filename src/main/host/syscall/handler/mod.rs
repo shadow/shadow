@@ -26,6 +26,7 @@ use crate::host::syscall::condition::SyscallCondition;
 use crate::host::syscall::formatter::log_syscall_simple;
 use crate::host::syscall::is_shadow_syscall;
 use crate::host::syscall::types::SyscallReturn;
+use crate::host::syscall::types::SyscallWakeupMechanism;
 use crate::host::syscall::types::{SyscallError, SyscallResult};
 use crate::host::thread::ThreadId;
 use crate::utility::counter::Counter;
@@ -62,6 +63,12 @@ mod wait;
 
 type LegacySyscallFn =
     unsafe extern "C-unwind" fn(*mut SyscallHandler, *const SyscallArgs) -> SyscallReturn;
+
+/// Temporary enum while we migrate to a Rust wakeup mechanism.
+#[derive(Debug)]
+pub enum WatcherKind {
+    Legacy(SyscallCondition),
+}
 
 /// Encodes the status of a syscall after trying to invoke it.
 #[derive(Debug, PartialEq, Eq)]
@@ -101,11 +108,11 @@ enum State {
     /// waiting for a socket to be readable/writable or waiting for a timeout.
     /// We store the pending syscall number and the events that need to occur to
     /// be able to resume.
-    Pending(SyscallNum, SyscallCondition),
+    Pending(SyscallNum, WatcherKind),
     /// The previous syscall invocation completed, but we needed to defer the
     /// result to move time forward to absorb unblocked syscall CPU latency. We
     /// can return the completed status when the caller resumes.
-    Deferred(SyscallNum, SyscallCondition, SyscallStatus),
+    Deferred(SyscallNum, WatcherKind, SyscallStatus),
 }
 
 // Will eventually contain syscall handler state once migrated from the c handler
@@ -171,25 +178,29 @@ impl SyscallHandler {
         let prev_state = std::mem::replace(&mut self.state, State::Idle);
 
         // Will be Some if we were previously blocked on this syscall.
-        let pending_cond = match prev_state {
+        let pending_watcher = match prev_state {
             State::Idle => None,
             State::Running(_) => None,
-            State::Pending(num, cond) => {
+            State::Pending(num, watcher) => {
                 // Make sure the pending syscall is being executed again.
                 assert_eq!(num, syscall_num, "expected syscall {num} got {syscall_num}");
-                Some(cond)
+                Some(watcher)
             }
-            State::Deferred(num, cond, status) => {
+            State::Deferred(num, watcher, status) => {
                 // The syscall was already completed, but we delayed the
                 // response to yield the CPU.
                 assert_eq!(num, syscall_num, "expected syscall {num} got {syscall_num}");
                 assert_ne!(status, SyscallStatus::Pending);
 
+                let expire_time = match &watcher {
+                    WatcherKind::Legacy(cond) => cond.timeout().unwrap(),
+                };
+
                 // Check if we absorbed all of the CPU time yet.
-                if Worker::current_time().unwrap() < cond.timeout().unwrap() {
+                if Worker::current_time().unwrap() < expire_time {
                     // We can get here if we received an interrupt while waiting
                     // for time to progress, but we have more time to absorb.
-                    self.state = State::Deferred(num, cond, status);
+                    self.state = State::Deferred(num, watcher, status);
                     return SyscallStatus::Pending;
                 } else {
                     // All time is absorbed, return the deferred result now.
@@ -198,7 +209,7 @@ impl SyscallHandler {
             }
         };
 
-        let was_blocked = pending_cond.is_some();
+        let was_blocked = pending_watcher.is_some();
 
         log::trace!(
             "SYSCALL_HANDLER_PRE: {} ({}){} — ({}, tid={})",
@@ -232,7 +243,7 @@ impl SyscallHandler {
                 objs: ctx,
                 args,
                 handler: self,
-                pending_cond,
+                pending_watcher,
             };
 
             // We only need to store the did_timeout_expire bool to support C
@@ -327,10 +338,14 @@ impl SyscallHandler {
                 let reg = SyscallReg::from(-(i64::from(errno)));
                 SyscallStatus::Complete(reg, restartable)
             }
-            Err(SyscallError::Blocked { condition, .. }) => {
+            Err(SyscallError::Blocked { wakeup, .. }) => {
                 // We do not need to defer the result in this case.
-                condition.wait(ctx.host, ctx.process, ctx.thread);
-                self.state = State::Pending(syscall_num, condition);
+                match wakeup {
+                    SyscallWakeupMechanism::Legacy(cond) => {
+                        cond.wait(ctx.host, ctx.process, ctx.thread);
+                        self.state = State::Pending(syscall_num, WatcherKind::Legacy(cond));
+                    }
+                }
                 return SyscallStatus::Pending;
             }
             Err(SyscallError::Native) => SyscallStatus::DoNative,
@@ -343,7 +358,8 @@ impl SyscallHandler {
             // the CPU. Set up a wakeup mechanism specifically for this wait.
             let defer_cond = SyscallCondition::new_from_wakeup_time(defer_time);
             defer_cond.wait(ctx.host, ctx.process, ctx.thread);
-            self.state = State::Deferred(syscall_num, defer_cond, status);
+            let watcher = WatcherKind::Legacy(defer_cond);
+            self.state = State::Deferred(syscall_num, watcher, status);
             SyscallStatus::Pending
         } else {
             self.state = State::Idle;
@@ -415,8 +431,12 @@ impl SyscallHandler {
         match &mut self.state {
             State::Idle => false,
             State::Running(_) => false,
-            State::Pending(_, cond) => cond.wakeup_for_signal(host, signal),
-            State::Deferred(_, cond, _) => cond.wakeup_for_signal(host, signal),
+            State::Pending(_, wakeup) => match wakeup {
+                WatcherKind::Legacy(cond) => cond.wakeup_for_signal(host, signal),
+            },
+            State::Deferred(_, wakeup, _) => match wakeup {
+                WatcherKind::Legacy(cond) => cond.wakeup_for_signal(host, signal),
+            },
         }
     }
 
@@ -804,7 +824,7 @@ pub struct SyscallContext<'a, 'b> {
     pub objs: &'a ThreadContext<'b>,
     pub args: &'a SyscallArgs,
     pub handler: &'a mut SyscallHandler,
-    pub pending_cond: Option<SyscallCondition>,
+    pending_watcher: Option<WatcherKind>,
 }
 
 impl<'a, 'b> SyscallContext<'a, 'b> {
@@ -815,7 +835,7 @@ impl<'a, 'b> SyscallContext<'a, 'b> {
     /// returns `true`, then the previous syscall handler that ran was also
     /// `connect` and it returned `SyscallError::Blocked`.
     pub fn was_pending(&self) -> bool {
-        self.pending_cond.is_some()
+        self.pending_watcher.is_some()
     }
 
     /// Returns true if this syscall invocation resulted in a pending condition,
@@ -828,15 +848,15 @@ impl<'a, 'b> SyscallContext<'a, 'b> {
     }
 
     pub fn pending_timeout(&self) -> Option<EmulatedTime> {
-        self.pending_cond
-            .as_ref()
-            .and_then(|cond| cond.timeout())
+        self.pending_watcher.as_ref().and_then(|x| match x {
+            WatcherKind::Legacy(cond) => cond.timeout(),
+        })
     }
 
     pub fn pending_file(&self) -> Option<OpenFile> {
-        self.pending_cond
-            .as_ref()
-            .and_then(|cond| cond.active_file().cloned())
+        self.pending_watcher.as_ref().and_then(|x| match x {
+            WatcherKind::Legacy(cond) => cond.active_file().cloned(),
+        })
     }
 }
 
