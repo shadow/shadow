@@ -1062,4 +1062,217 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_from_linux_api_timespec() {
+        // Exercise both nanosecond-based `linux_api` types (the `libc` variant
+        // is covered above). Each case pins a boundary of the validation.
+        macro_rules! check {
+            ($ty:ty) => {{
+                let mk = |sec: i64, nsec: i64| {
+                    let mut t: $ty = shadow_pod::zeroed();
+                    t.tv_sec = sec as _;
+                    t.tv_nsec = nsec as _;
+                    t
+                };
+                assert_eq!(SimulationTime::try_from(mk(0, 0)), Ok(SimulationTime::ZERO));
+                assert_eq!(
+                    SimulationTime::try_from(mk(1, 2)),
+                    Ok(SimulationTime::from_secs(1) + SimulationTime::from_nanos(2))
+                );
+                // Largest valid sub-second value is accepted.
+                assert_eq!(
+                    SimulationTime::try_from(mk(0, 999_999_999)),
+                    Ok(SimulationTime::from_nanos(999_999_999))
+                );
+                // One past that is rejected.
+                assert_eq!(SimulationTime::try_from(mk(0, 1_000_000_000)), Err(()));
+                // Negative components are rejected (each independently).
+                assert_eq!(SimulationTime::try_from(mk(0, -1)), Err(()));
+                assert_eq!(SimulationTime::try_from(mk(-1, 0)), Err(()));
+            }};
+        }
+        check!(linux_api::time::timespec);
+        check!(linux_api::time::kernel_timespec);
+    }
+
+    #[test]
+    fn test_from_linux_api_timeval() {
+        // Exercise both microsecond-based `linux_api` types.
+        macro_rules! check {
+            ($ty:ty) => {{
+                let mk = |sec: i64, usec: i64| {
+                    let mut t: $ty = shadow_pod::zeroed();
+                    t.tv_sec = sec as _;
+                    t.tv_usec = usec as _;
+                    t
+                };
+                assert_eq!(SimulationTime::try_from(mk(0, 0)), Ok(SimulationTime::ZERO));
+                assert_eq!(
+                    SimulationTime::try_from(mk(1, 2)),
+                    Ok(SimulationTime::from_secs(1) + SimulationTime::from_micros(2))
+                );
+                // Largest valid sub-second value is accepted.
+                assert_eq!(
+                    SimulationTime::try_from(mk(0, 999_999)),
+                    Ok(SimulationTime::from_micros(999_999))
+                );
+                // One past that is rejected.
+                assert_eq!(SimulationTime::try_from(mk(0, 1_000_000)), Err(()));
+                // Negative components are rejected (each independently).
+                assert_eq!(SimulationTime::try_from(mk(0, -1)), Err(()));
+                assert_eq!(SimulationTime::try_from(mk(-1, 0)), Err(()));
+            }};
+        }
+        check!(linux_api::time::timeval);
+        check!(linux_api::time::kernel_old_timeval);
+    }
+
+    #[test]
+    fn test_duration_trait_impl() {
+        // Exercise the `tcp::util::time::Duration` trait impl explicitly (via
+        // UFCS, so the trait methods are used rather than the inherent ones),
+        // so accessors/constructors/checked ops are each pinned to a value.
+        use tcp::util::time::Duration as TcpDur;
+
+        // Use a non-trivial number of seconds (not 0 or 1) so a mutant that
+        // replaces `as_secs` with a constant is caught.
+        let t = SimulationTime::from_secs(3)
+            + SimulationTime::from_millis(2)
+            + SimulationTime::from_micros(3)
+            + SimulationTime::from_nanos(4);
+
+        assert_eq!(TcpDur::as_secs(&t), 3);
+        assert_eq!(TcpDur::as_millis(&t), 3_002);
+        assert_eq!(TcpDur::as_micros(&t), 3_002_003);
+        assert_eq!(TcpDur::as_nanos(&t), 3_002_003_004);
+        assert_eq!(TcpDur::subsec_millis(&t), 2);
+        assert_eq!(TcpDur::subsec_micros(&t), 2_003);
+        assert_eq!(TcpDur::subsec_nanos(&t), 2_003_004);
+        assert!(!TcpDur::is_zero(&t));
+        assert!(TcpDur::is_zero(&SimulationTime::ZERO));
+
+        assert_eq!(
+            <SimulationTime as TcpDur>::from_secs(2),
+            SimulationTime::from_secs(2)
+        );
+        assert_eq!(
+            <SimulationTime as TcpDur>::from_millis(2),
+            SimulationTime::from_millis(2)
+        );
+        assert_eq!(
+            <SimulationTime as TcpDur>::from_micros(2),
+            SimulationTime::from_micros(2)
+        );
+        assert_eq!(
+            <SimulationTime as TcpDur>::from_nanos(2),
+            SimulationTime::from_nanos(2)
+        );
+
+        let one = SimulationTime::SECOND;
+        assert_eq!(
+            TcpDur::checked_add(one, one),
+            Some(SimulationTime::from_secs(2))
+        );
+        assert_eq!(TcpDur::checked_add(SimulationTime::MAX, one), None);
+        assert_eq!(TcpDur::checked_sub(one, one), Some(SimulationTime::ZERO));
+        assert_eq!(TcpDur::checked_sub(SimulationTime::ZERO, one), None);
+        assert_eq!(
+            TcpDur::checked_mul(one, 3),
+            Some(SimulationTime::from_secs(3))
+        );
+        assert_eq!(TcpDur::checked_mul(SimulationTime::MAX, 2), None);
+        assert_eq!(
+            TcpDur::checked_div(SimulationTime::from_secs(6), 2),
+            Some(SimulationTime::from_secs(3))
+        );
+    }
+
+    #[test]
+    fn test_inherent_predicates_and_accessors() {
+        let t = SimulationTime::from_secs(1)
+            + SimulationTime::from_millis(2)
+            + SimulationTime::from_micros(3)
+            + SimulationTime::from_nanos(4);
+
+        assert!(SimulationTime::ZERO.is_zero());
+        assert!(!t.is_zero());
+        assert!(t.is_positive());
+        assert!(!SimulationTime::ZERO.is_positive());
+
+        assert_eq!(t.subsec_millis(), 2);
+        assert_eq!(t.subsec_micros(), 2_003);
+        assert_eq!(t.subsec_nanos(), 2_003_004);
+        assert_eq!(SimulationTime::SECOND.as_nanos_f64(), 1e9);
+
+        // checked_sub / checked_div / checked_rem boundaries.
+        assert_eq!(
+            SimulationTime::SECOND.checked_sub(SimulationTime::SECOND),
+            Some(SimulationTime::ZERO)
+        );
+        assert_eq!(
+            SimulationTime::ZERO.checked_sub(SimulationTime::SECOND),
+            None
+        );
+        assert_eq!(
+            SimulationTime::from_secs(6).checked_div(2),
+            Some(SimulationTime::from_secs(3))
+        );
+        assert_eq!(SimulationTime::SECOND.checked_div(0), None);
+        assert_eq!(
+            SimulationTime::from_secs(5).checked_rem(SimulationTime::from_secs(2)),
+            Some(SimulationTime::from_secs(1))
+        );
+        assert_eq!(
+            SimulationTime::SECOND.checked_rem(SimulationTime::ZERO),
+            None
+        );
+
+        // from_duration boundary (max valid; and a small value).
+        assert_eq!(
+            SimulationTime::from_duration(Duration::from_nanos(SIMTIME_MAX)),
+            SimulationTime::MAX
+        );
+        assert_eq!(
+            SimulationTime::from_duration(Duration::from_nanos(5)),
+            SimulationTime::from_nanos(5)
+        );
+    }
+
+    #[test]
+    fn test_libc_time_subsec_boundaries() {
+        // The largest valid sub-second value must be accepted (the existing
+        // libc tests only cover values well below the limit).
+        assert_eq!(
+            SimulationTime::try_from(libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 999_999_999,
+            }),
+            Ok(SimulationTime::from_nanos(999_999_999))
+        );
+        assert_eq!(
+            SimulationTime::try_from(libc::timeval {
+                tv_sec: 0,
+                tv_usec: 999_999,
+            }),
+            Ok(SimulationTime::from_micros(999_999))
+        );
+    }
+
+    #[test]
+    fn test_assign_operators() {
+        let mut t = SimulationTime::from_secs(1);
+        t += SimulationTime::from_secs(2);
+        assert_eq!(t, SimulationTime::from_secs(3));
+        t -= SimulationTime::from_secs(1);
+        assert_eq!(t, SimulationTime::from_secs(2));
+        t *= 3;
+        assert_eq!(t, SimulationTime::from_secs(6));
+        t /= 2;
+        assert_eq!(t, SimulationTime::from_secs(3));
+        assert_eq!(
+            SimulationTime::from_secs(5) % SimulationTime::from_secs(2),
+            SimulationTime::from_secs(1)
+        );
+    }
 }
