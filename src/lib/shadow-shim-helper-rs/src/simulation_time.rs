@@ -131,7 +131,9 @@ impl SimulationTime {
 
     pub fn saturating_add(self, other: Self) -> Self {
         let sum = self.0.checked_add(other.0).unwrap_or(SIMTIME_MAX);
-        SimulationTime::from_c_simtime(sum).unwrap()
+        // `sum` may still exceed `SIMTIME_MAX` without overflowing `u64`, in
+        // which case `from_c_simtime` returns `None`; saturate rather than panic.
+        SimulationTime::from_c_simtime(sum).unwrap_or(SimulationTime::MAX)
     }
 
     pub fn saturating_sub(self, other: Self) -> Self {
@@ -141,7 +143,9 @@ impl SimulationTime {
 
     pub fn saturating_mul(self, other: u64) -> Self {
         let product = self.0.checked_mul(other).unwrap_or(SIMTIME_MAX);
-        SimulationTime::from_c_simtime(product).unwrap()
+        // `product` may still exceed `SIMTIME_MAX` without overflowing `u64`, in
+        // which case `from_c_simtime` returns `None`; saturate rather than panic.
+        SimulationTime::from_c_simtime(product).unwrap_or(SimulationTime::MAX)
     }
 
     pub fn try_from_secs(s: u64) -> Option<Self> {
@@ -615,6 +619,21 @@ pub mod export {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_saturating_add_does_not_panic() {
+        // A sum that exceeds SIMTIME_MAX but not u64::MAX must saturate, not panic.
+        assert_eq!(SimulationTime::MAX.saturating_add(SimulationTime::NANOSECOND), SimulationTime::MAX);
+        assert_eq!(SimulationTime::MAX.saturating_add(SimulationTime::MAX), SimulationTime::MAX);
+    }
+
+    #[test]
+    fn test_saturating_mul_does_not_panic() {
+        // A product that exceeds SIMTIME_MAX but not u64::MAX must saturate, not panic.
+        let half = SimulationTime(9_000_000_000_000_000_000);
+        assert_eq!(half.saturating_mul(2), SimulationTime::MAX);
+        assert_eq!(SimulationTime::MAX.saturating_mul(2), SimulationTime::MAX);
+    }
 
     #[test]
     fn test_from_csimtime() {
