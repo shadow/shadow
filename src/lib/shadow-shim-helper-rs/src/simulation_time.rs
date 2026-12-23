@@ -623,8 +623,14 @@ mod tests {
     #[test]
     fn test_saturating_add_does_not_panic() {
         // A sum that exceeds SIMTIME_MAX but not u64::MAX must saturate, not panic.
-        assert_eq!(SimulationTime::MAX.saturating_add(SimulationTime::NANOSECOND), SimulationTime::MAX);
-        assert_eq!(SimulationTime::MAX.saturating_add(SimulationTime::MAX), SimulationTime::MAX);
+        assert_eq!(
+            SimulationTime::MAX.saturating_add(SimulationTime::NANOSECOND),
+            SimulationTime::MAX
+        );
+        assert_eq!(
+            SimulationTime::MAX.saturating_add(SimulationTime::MAX),
+            SimulationTime::MAX
+        );
     }
 
     #[test]
