@@ -25,9 +25,9 @@ use crate::host::process::ProcessId;
 use crate::host::syscall::condition::SyscallCondition;
 use crate::host::syscall::formatter::log_syscall_simple;
 use crate::host::syscall::is_shadow_syscall;
-use crate::host::syscall::types::SyscallReturn;
-use crate::host::syscall::types::SyscallWakeupMechanism;
-use crate::host::syscall::types::{SyscallError, SyscallResult};
+use crate::host::syscall::types::{
+    ResumeFn, SyscallError, SyscallResult, SyscallReturn, SyscallWakeupMechanism,
+};
 use crate::host::thread::ThreadId;
 use crate::host::watcher::{ThreadWakeupWatcher, WatchEvent, WatchList};
 use crate::utility::counter::Counter;
@@ -121,7 +121,7 @@ enum State {
 struct PendingState {
     num: SyscallNum,
     watcher: WatcherKind,
-    timeout: Option<EmulatedTime>,
+    resume_fn: Option<ResumeFn>,
     open_file: Option<OpenFile>,
 }
 
@@ -351,13 +351,13 @@ impl SyscallHandler {
                         PendingState {
                             num: syscall_num,
                             watcher: WatcherKind::Legacy(cond),
-                            timeout: None,
+                            resume_fn: None,
                             open_file: None,
                         }
                     }
                     SyscallWakeupMechanism::Modern {
                         events,
-                        timeout,
+                        resume_fn,
                         open_file,
                     } => {
                         let (pid, tid) = (ctx.process.id(), ctx.thread.id());
@@ -365,7 +365,7 @@ impl SyscallHandler {
                         PendingState {
                             num: syscall_num,
                             watcher: WatcherKind::Modern(watcher),
-                            timeout,
+                            resume_fn,
                             open_file,
                         }
                     }
@@ -485,7 +485,14 @@ impl SyscallHandler {
 
         macro_rules! handle {
             ($f:ident) => {{
-                let rv = SyscallHandlerFn::call(Self::$f, &mut ctx);
+                // Call the resume function if the handler previously blocked
+                // and provided one, otherwise call the main handler function.
+                let rv =
+                    if let Some(resume_fn) = ctx.state.as_mut().and_then(|s| s.resume_fn.take()) {
+                        resume_fn.call(&mut ctx)
+                    } else {
+                        SyscallHandlerFn::call(Self::$f, &mut ctx)
+                    };
 
                 // log the syscall if enabled
                 if let Some(strace_fmt_options) = ctx.objs.process.strace_logging_options() {
@@ -889,13 +896,6 @@ impl<'a, 'b> SyscallContext<'a, 'b> {
         };
 
         timeout.is_some_and(|t| t <= Worker::current_time().unwrap())
-    }
-
-    pub fn pending_timeout(&self) -> Option<EmulatedTime> {
-        self.state.as_ref().and_then(|x| match &x.watcher {
-            WatcherKind::Legacy(cond) => cond.timeout(),
-            WatcherKind::Modern(_) => x.timeout,
-        })
     }
 
     pub fn pending_file(&self) -> Option<OpenFile> {

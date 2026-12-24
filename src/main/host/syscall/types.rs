@@ -14,6 +14,7 @@ use crate::host::descriptor::{File, FileState, OpenFile};
 use crate::host::futex_table::FutexRef;
 use crate::host::syscall::Trigger;
 use crate::host::syscall::condition::SyscallCondition;
+use crate::host::syscall::handler::SyscallContext;
 use crate::host::watcher::{WatchEvent, WatchList};
 
 /// Wrapper around a [`ForeignPtr`] that encapsulates its size and current position.
@@ -146,13 +147,39 @@ pub enum SyscallError {
     Native,
 }
 
+/// A function that can be returned by a syscall handler when it must block on a
+/// pending event. This allows a syscall handler to complete in steps, rather
+/// that re-executing all syscall logic on resumption.
+pub struct ResumeFn(Box<dyn FnOnce(&mut SyscallContext) -> SyscallResult + Send>);
+
+impl ResumeFn {
+    /// Create a new resume function to be called when a syscall resumes.
+    pub fn new<F>(f: F) -> Self
+    where
+        F: FnOnce(&mut SyscallContext) -> SyscallResult + Send + 'static,
+    {
+        Self(Box::new(f))
+    }
+
+    /// Call the configured resume function.
+    pub fn call(self, ctx: &mut SyscallContext) -> SyscallResult {
+        (self.0)(ctx)
+    }
+}
+
+impl std::fmt::Debug for ResumeFn {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("ResumeFn(..)")
+    }
+}
+
 /// Temporary enum while we migrate to a Rust wakeup mechanism.
 #[derive(Debug)]
 pub enum SyscallWakeupMechanism {
     Legacy(SyscallCondition),
     Modern {
         events: WatchList,
-        timeout: Option<EmulatedTime>,
+        resume_fn: Option<ResumeFn>,
         open_file: Option<OpenFile>,
     },
 }
@@ -223,11 +250,22 @@ impl From<std::io::Error> for SyscallError {
 }
 
 impl SyscallError {
+    pub fn new_blocked_on(events: WatchList, resume_fn: ResumeFn, restartable: bool) -> Self {
+        Self::Blocked {
+            wakeup: SyscallWakeupMechanism::Modern {
+                events,
+                resume_fn: Some(resume_fn),
+                open_file: None,
+            },
+            restartable,
+        }
+    }
+
     pub fn new_blocked_on_file(file: File, state: FileState, restartable: bool) -> Self {
         Self::Blocked {
             wakeup: SyscallWakeupMechanism::Modern {
                 events: WatchList::new().with_signal().with_file(file, state),
-                timeout: None,
+                resume_fn: None,
                 open_file: None,
             },
             restartable,
@@ -254,7 +292,7 @@ impl SyscallError {
         Self::Blocked {
             wakeup: SyscallWakeupMechanism::Modern {
                 events: WatchList::new().with_signal().with_timeout(unblock_time),
-                timeout: Some(unblock_time),
+                resume_fn: None,
                 open_file: None,
             },
             restartable,
@@ -274,11 +312,8 @@ impl SyscallError {
         if let Self::Blocked { wakeup, .. } = &mut self {
             match wakeup {
                 SyscallWakeupMechanism::Legacy(cond) => cond.set_timeout(Some(unblock_time)),
-                SyscallWakeupMechanism::Modern {
-                    events, timeout, ..
-                } => {
+                SyscallWakeupMechanism::Modern { events, .. } => {
                     events.push(WatchEvent::Timeout(unblock_time));
-                    *timeout = Some(unblock_time);
                 }
             }
         }
