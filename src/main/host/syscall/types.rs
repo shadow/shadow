@@ -14,6 +14,7 @@ use crate::host::descriptor::{File, FileState, OpenFile};
 use crate::host::futex_table::FutexRef;
 use crate::host::syscall::Trigger;
 use crate::host::syscall::condition::SyscallCondition;
+use crate::host::watcher::{WatchEvent, WatchList};
 
 /// Wrapper around a [`ForeignPtr`] that encapsulates its size and current position.
 #[derive(Copy, Clone)]
@@ -149,6 +150,11 @@ pub enum SyscallError {
 #[derive(Debug)]
 pub enum SyscallWakeupMechanism {
     Legacy(SyscallCondition),
+    Modern {
+        events: WatchList,
+        timeout: Option<EmulatedTime>,
+        open_file: Option<OpenFile>,
+    },
 }
 
 pub type SyscallResult = Result<SyscallReg, SyscallError>;
@@ -219,9 +225,11 @@ impl From<std::io::Error> for SyscallError {
 impl SyscallError {
     pub fn new_blocked_on_file(file: File, state: FileState, restartable: bool) -> Self {
         Self::Blocked {
-            wakeup: SyscallWakeupMechanism::Legacy(SyscallCondition::new(Trigger::from_file(
-                file, state,
-            ))),
+            wakeup: SyscallWakeupMechanism::Modern {
+                events: WatchList::new().with_signal().with_file(file, state),
+                timeout: None,
+                open_file: None,
+            },
             restartable,
         }
     }
@@ -244,9 +252,11 @@ impl SyscallError {
 
     pub fn new_blocked_until(unblock_time: EmulatedTime, restartable: bool) -> Self {
         Self::Blocked {
-            wakeup: SyscallWakeupMechanism::Legacy(SyscallCondition::new_from_wakeup_time(
-                unblock_time,
-            )),
+            wakeup: SyscallWakeupMechanism::Modern {
+                events: WatchList::new().with_signal().with_timeout(unblock_time),
+                timeout: Some(unblock_time),
+                open_file: None,
+            },
             restartable,
         }
     }
@@ -264,17 +274,24 @@ impl SyscallError {
         if let Self::Blocked { wakeup, .. } = &mut self {
             match wakeup {
                 SyscallWakeupMechanism::Legacy(cond) => cond.set_timeout(Some(unblock_time)),
+                SyscallWakeupMechanism::Modern {
+                    events, timeout, ..
+                } => {
+                    events.push(WatchEvent::Timeout(unblock_time));
+                    *timeout = Some(unblock_time);
+                }
             }
         }
         self
     }
 
-    /// Holds the file open while the error is in a Blocked state.. This call
+    /// Holds the file open while the error is in a Blocked state. This call
     /// has no effect on Failed or Native error types.
     pub fn with_ofile(mut self, ofile: OpenFile) -> Self {
         if let Self::Blocked { wakeup, .. } = &mut self {
             match wakeup {
                 SyscallWakeupMechanism::Legacy(cond) => cond.set_active_file(ofile),
+                SyscallWakeupMechanism::Modern { open_file, .. } => *open_file = Some(ofile),
             }
         }
         self

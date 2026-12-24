@@ -29,6 +29,7 @@ use crate::host::syscall::types::SyscallReturn;
 use crate::host::syscall::types::SyscallWakeupMechanism;
 use crate::host::syscall::types::{SyscallError, SyscallResult};
 use crate::host::thread::ThreadId;
+use crate::host::watcher::{ThreadWakeupWatcher, WatchEvent, WatchList};
 use crate::utility::counter::Counter;
 
 #[cfg(feature = "perf_timers")]
@@ -66,8 +67,9 @@ type LegacySyscallFn =
 
 /// Temporary enum while we migrate to a Rust wakeup mechanism.
 #[derive(Debug)]
-pub enum WatcherKind {
+enum WatcherKind {
     Legacy(SyscallCondition),
+    Modern(ThreadWakeupWatcher),
 }
 
 /// Encodes the status of a syscall after trying to invoke it.
@@ -106,13 +108,21 @@ enum State {
     Running(bool),
     /// The previous syscall invocation could not complete because it is, e.g.,
     /// waiting for a socket to be readable/writable or waiting for a timeout.
-    /// We store the pending syscall number and the events that need to occur to
-    /// be able to resume.
-    Pending(SyscallNum, WatcherKind),
+    /// We store the pending syscall number and other state needed to resume.
+    Pending(PendingState),
     /// The previous syscall invocation completed, but we needed to defer the
     /// result to move time forward to absorb unblocked syscall CPU latency. We
     /// can return the completed status when the caller resumes.
-    Deferred(SyscallNum, WatcherKind, SyscallStatus),
+    Deferred(SyscallNum, ThreadWakeupWatcher, SyscallStatus),
+}
+
+/// Persistent storage for a syscall that is blocked on pending events.
+#[derive(Debug)]
+struct PendingState {
+    num: SyscallNum,
+    watcher: WatcherKind,
+    timeout: Option<EmulatedTime>,
+    open_file: Option<OpenFile>,
 }
 
 // Will eventually contain syscall handler state once migrated from the c handler
@@ -178,13 +188,13 @@ impl SyscallHandler {
         let prev_state = std::mem::replace(&mut self.state, State::Idle);
 
         // Will be Some if we were previously blocked on this syscall.
-        let pending_watcher = match prev_state {
-            State::Idle => None,
-            State::Running(_) => None,
-            State::Pending(num, watcher) => {
+        let pending_state = match prev_state {
+            State::Idle | State::Running(_) => None,
+            State::Pending(state) => {
                 // Make sure the pending syscall is being executed again.
+                let num = state.num;
                 assert_eq!(num, syscall_num, "expected syscall {num} got {syscall_num}");
-                Some(watcher)
+                Some(state)
             }
             State::Deferred(num, watcher, status) => {
                 // The syscall was already completed, but we delayed the
@@ -192,24 +202,19 @@ impl SyscallHandler {
                 assert_eq!(num, syscall_num, "expected syscall {num} got {syscall_num}");
                 assert_ne!(status, SyscallStatus::Pending);
 
-                let expire_time = match &watcher {
-                    WatcherKind::Legacy(cond) => cond.timeout().unwrap(),
-                };
-
-                // Check if we absorbed all of the CPU time yet.
-                if Worker::current_time().unwrap() < expire_time {
-                    // We can get here if we received an interrupt while waiting
-                    // for time to progress, but we have more time to absorb.
-                    self.state = State::Deferred(num, watcher, status);
-                    return SyscallStatus::Pending;
+                // Ensure we absorbed all of the CPU time.
+                if let Some(WatchEvent::Timeout(t)) = watcher.waking_event().as_ref() {
+                    assert!(*t <= Worker::current_time().unwrap());
                 } else {
-                    // All time is absorbed, return the deferred result now.
-                    return status;
+                    panic!("Unknown wakeup while in a deferred state");
                 }
+
+                // All time is absorbed, return the deferred result now.
+                return status;
             }
         };
 
-        let was_blocked = pending_watcher.is_some();
+        let was_blocked = pending_state.is_some();
 
         log::trace!(
             "SYSCALL_HANDLER_PRE: {} ({}){} — ({}, tid={})",
@@ -243,7 +248,7 @@ impl SyscallHandler {
                 objs: ctx,
                 args,
                 handler: self,
-                pending_watcher,
+                state: pending_state,
             };
 
             // We only need to store the did_timeout_expire bool to support C
@@ -340,12 +345,32 @@ impl SyscallHandler {
             }
             Err(SyscallError::Blocked { wakeup, .. }) => {
                 // We do not need to defer the result in this case.
-                match wakeup {
+                let pending_state = match wakeup {
                     SyscallWakeupMechanism::Legacy(cond) => {
                         cond.wait(ctx.host, ctx.process, ctx.thread);
-                        self.state = State::Pending(syscall_num, WatcherKind::Legacy(cond));
+                        PendingState {
+                            num: syscall_num,
+                            watcher: WatcherKind::Legacy(cond),
+                            timeout: None,
+                            open_file: None,
+                        }
                     }
-                }
+                    SyscallWakeupMechanism::Modern {
+                        events,
+                        timeout,
+                        open_file,
+                    } => {
+                        let (pid, tid) = (ctx.process.id(), ctx.thread.id());
+                        let watcher = ThreadWakeupWatcher::new(ctx.host, pid, tid, events);
+                        PendingState {
+                            num: syscall_num,
+                            watcher: WatcherKind::Modern(watcher),
+                            timeout,
+                            open_file,
+                        }
+                    }
+                };
+                self.state = State::Pending(pending_state);
                 return SyscallStatus::Pending;
             }
             Err(SyscallError::Native) => SyscallStatus::DoNative,
@@ -356,9 +381,11 @@ impl SyscallHandler {
         {
             // We have determined we need to wait to return this result to yield
             // the CPU. Set up a wakeup mechanism specifically for this wait.
-            let defer_cond = SyscallCondition::new_from_wakeup_time(defer_time);
-            defer_cond.wait(ctx.host, ctx.process, ctx.thread);
-            let watcher = WatcherKind::Legacy(defer_cond);
+            // Note: we do not wait for the signal event here, so we are
+            // simulating an uninterruptable CPU blockage.
+            let events = WatchList::new().with_timeout(defer_time);
+            let (pid, tid) = (ctx.process.id(), ctx.thread.id());
+            let watcher = ThreadWakeupWatcher::new(ctx.host, pid, tid, events);
             self.state = State::Deferred(syscall_num, watcher, status);
             SyscallStatus::Pending
         } else {
@@ -424,19 +451,24 @@ impl SyscallHandler {
 
     /// If there is a pending or deferred syscall, and it is not yet scheduled
     /// to wake up, then we schedule a wakeup (which will happen via a call to
-    /// `host_resume()`) and return true. Otherwise we return false, which could
-    /// mean either we are not in an interruptable state, or we did not schedule
-    /// a new wakeup because one was already schedule or the signal was blocked.
+    /// `host_resume()`). We return true if we delivered the interrupt sigal, or
+    /// false if we are not in an interruptable state.
     pub fn interrupt_with_signal(&mut self, host: &Host, signal: Signal) -> bool {
         match &mut self.state {
-            State::Idle => false,
-            State::Running(_) => false,
-            State::Pending(_, wakeup) => match wakeup {
-                WatcherKind::Legacy(cond) => cond.wakeup_for_signal(host, signal),
-            },
-            State::Deferred(_, wakeup, _) => match wakeup {
-                WatcherKind::Legacy(cond) => cond.wakeup_for_signal(host, signal),
-            },
+            State::Idle | State::Running(_) => false,
+            State::Pending(state) => {
+                match &mut state.watcher {
+                    WatcherKind::Legacy(cond) => {
+                        cond.wakeup_for_signal(host, signal);
+                    }
+                    WatcherKind::Modern(watcher) => watcher.interrupt(host, signal),
+                };
+                true
+            }
+            State::Deferred(_, watcher, _) => {
+                watcher.interrupt(host, signal);
+                true
+            }
         }
     }
 
@@ -823,8 +855,10 @@ impl std::ops::Drop for SyscallHandler {
 pub struct SyscallContext<'a, 'b> {
     pub objs: &'a ThreadContext<'b>,
     pub args: &'a SyscallArgs,
-    pub handler: &'a mut SyscallHandler,
-    pending_watcher: Option<WatcherKind>,
+    handler: &'a mut SyscallHandler,
+    /// If the syscall handler previously blocked, this holds the state we use
+    /// to properly resume it.
+    state: Option<PendingState>,
 }
 
 impl<'a, 'b> SyscallContext<'a, 'b> {
@@ -835,27 +869,39 @@ impl<'a, 'b> SyscallContext<'a, 'b> {
     /// returns `true`, then the previous syscall handler that ran was also
     /// `connect` and it returned `SyscallError::Blocked`.
     pub fn was_pending(&self) -> bool {
-        self.pending_watcher.is_some()
+        self.state.is_some()
     }
 
     /// Returns true if this syscall invocation resulted in a pending condition,
     /// the pending condition had a timeout, and the timeout time is before or
     /// at the current time.
     pub fn did_timeout_expire(&self) -> bool {
-        self.pending_timeout()
-            .map(|timeout| Worker::current_time().unwrap() >= timeout)
-            .unwrap_or(false)
+        let Some(state) = &self.state else {
+            return false;
+        };
+
+        let timeout = match &state.watcher {
+            WatcherKind::Legacy(cond) => cond.timeout(),
+            WatcherKind::Modern(watcher) => match *watcher.waking_event() {
+                Some(WatchEvent::Timeout(timeout)) => Some(timeout),
+                _ => None,
+            },
+        };
+
+        timeout.is_some_and(|t| t <= Worker::current_time().unwrap())
     }
 
     pub fn pending_timeout(&self) -> Option<EmulatedTime> {
-        self.pending_watcher.as_ref().and_then(|x| match x {
+        self.state.as_ref().and_then(|x| match &x.watcher {
             WatcherKind::Legacy(cond) => cond.timeout(),
+            WatcherKind::Modern(_) => x.timeout,
         })
     }
 
     pub fn pending_file(&self) -> Option<OpenFile> {
-        self.pending_watcher.as_ref().and_then(|x| match x {
+        self.state.as_ref().and_then(|x| match &x.watcher {
             WatcherKind::Legacy(cond) => cond.active_file().cloned(),
+            WatcherKind::Modern(_) => x.open_file.clone(),
         })
     }
 }
