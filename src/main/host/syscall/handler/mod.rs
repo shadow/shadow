@@ -655,6 +655,8 @@ impl SyscallHandler {
             | SyscallNum::NR_madvise
             | SyscallNum::NR_mkdir
             | SyscallNum::NR_mknod
+            | SyscallNum::NR_mlock
+            | SyscallNum::NR_munlock
             | SyscallNum::NR_removexattr
             | SyscallNum::NR_rename
             | SyscallNum::NR_rmdir
