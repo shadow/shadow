@@ -77,6 +77,7 @@ hosts:
 - [`experimental.native_preemption_enabled`](#experimentalnative_preemption_enabled)
 - [`experimental.native_preemption_native_interval`](#experimentalnative_preemption_native_interval)
 - [`experimental.native_preemption_sim_interval`](#experimentalnative_preemption_sim_interval)
+- [`experimental.pcap_use_nanos`](#experimentalpcap_use_nanos)
 - [`experimental.report_errors_to_stderr`](#experimentalreport_errors_to_stderr)
 - [`experimental.runahead`](#experimentalrunahead)
 - [`experimental.scheduler`](#experimentalscheduler)
@@ -381,6 +382,16 @@ For simulation efficiency, this latency is only actually applied when
 `max_unapplied_cpu_latency` is reached.
 
 No effect when `native_preemption_enabled` is false.
+
+#### `experimental.pcap_use_nanos`
+
+Default: false  
+Type: Bool
+
+Write pcap files with nanosecond timestamps instead of microsecond timestamps.
+
+The nanosecond pcap variant is less widely supported in software that reads pcap
+files.
 
 #### `experimental.report_errors_to_stderr`
 

@@ -110,6 +110,10 @@ Experimental (Unstable and may change or be removed at any time, regardless of S
           `native_preemption_native_interval` has elapsed without returning control to shadow.
           [default: "10 ms"]
 
+      --pcap-use-nanos <bool>
+          Write pcap files with nanosecond timestamps instead of microsecond timestamps [default:
+          false]
+
       --report-errors-to-stderr <bool>
           When true, report error-level messages to stderr in addition to logging to stdout.
           [default: true]

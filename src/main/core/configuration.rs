@@ -526,6 +526,12 @@ pub struct ExperimentalOptions {
     #[clap(long, value_name = "seconds")]
     #[clap(help = EXP_HELP.get("native_preemption_sim_interval").unwrap().as_str())]
     pub native_preemption_sim_interval: Option<units::Time<units::TimePrefix>>,
+
+    /// Write pcap files with nanosecond timestamps instead of microsecond timestamps
+    #[clap(hide_short_help = true)]
+    #[clap(long, value_name = "bool")]
+    #[clap(help = EXP_HELP.get("pcap_use_nanos").unwrap().as_str())]
+    pub pcap_use_nanos: Option<bool>,
 }
 
 impl ExperimentalOptions {
@@ -576,6 +582,7 @@ impl Default for ExperimentalOptions {
                 units::TimePrefix::Milli,
             )),
             native_preemption_sim_interval: Some(units::Time::new(10, units::TimePrefix::Milli)),
+            pcap_use_nanos: Some(false),
         }
     }
 }

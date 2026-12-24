@@ -37,7 +37,9 @@ MINOR changes (backwards-compatible):
   the prior behavior, which only applied codel to downstream packets.
 * Writes that fail with `EPIPE` on pipes, unix stream sockets, and TCP sockets
   now raise `SIGPIPE`, unless `MSG_NOSIGNAL` is set. (#2075)
-  
+* Add new option `experimental.pcap_use_nanos` for writing pcap files with
+  nanosecond timestamps. This will become the default in a future version and the
+  option will be removed. (#3185)
 
 PATCH changes (bugfixes):
 
