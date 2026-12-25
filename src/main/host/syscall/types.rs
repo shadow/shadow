@@ -14,6 +14,8 @@ use crate::host::descriptor::{File, FileState, OpenFile};
 use crate::host::futex_table::FutexRef;
 use crate::host::syscall::Trigger;
 use crate::host::syscall::condition::SyscallCondition;
+use crate::host::syscall::handler::SyscallContext;
+use crate::host::watcher::{WatchEvent, WatchList};
 
 /// Wrapper around a [`ForeignPtr`] that encapsulates its size and current position.
 #[derive(Copy, Clone)]
@@ -123,23 +125,63 @@ impl<T> ForeignArrayPtr<T> {
 
 // Calling all of these errors is stretching the semantics of 'error' a bit,
 // but it makes for fluent programming in syscall handlers using the `?` operator.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum SyscallError {
-    Failed(Failed),
-    Blocked(Blocked),
+    /// The syscall handler indicated that the invoked syscall failed.
+    Failed {
+        /// The type of error as specified by the syscall handler.
+        errno: linux_api::errno::Errno,
+        /// Specifies if the syscall is restartable in case signal causes an
+        /// interrupt error.
+        restartable: bool,
+    },
+    /// Completion of the syscall is pending some event, e.g., i/o on a socket.
+    Blocked {
+        /// Holds the events that need to occur to complete the syscall.
+        wakeup: SyscallWakeupMechanism,
+        /// Specifies if the syscall is restartable in case signal causes an
+        /// interrupt error.
+        restartable: bool,
+    },
+    /// The syscall should be run natively in the managed thread.
     Native,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub struct Blocked {
-    pub condition: SyscallCondition,
-    pub restartable: bool,
+/// A function that can be returned by a syscall handler when it must block on a
+/// pending event. This allows a syscall handler to complete in steps, rather
+/// that re-executing all syscall logic on resumption.
+pub struct ResumeFn(Box<dyn FnOnce(&mut SyscallContext) -> SyscallResult + Send>);
+
+impl ResumeFn {
+    /// Create a new resume function to be called when a syscall resumes.
+    pub fn new<F>(f: F) -> Self
+    where
+        F: FnOnce(&mut SyscallContext) -> SyscallResult + Send + 'static,
+    {
+        Self(Box::new(f))
+    }
+
+    /// Call the configured resume function.
+    pub fn call(self, ctx: &mut SyscallContext) -> SyscallResult {
+        (self.0)(ctx)
+    }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub struct Failed {
-    pub errno: linux_api::errno::Errno,
-    pub restartable: bool,
+impl std::fmt::Debug for ResumeFn {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("ResumeFn(..)")
+    }
+}
+
+/// Temporary enum while we migrate to a Rust wakeup mechanism.
+#[derive(Debug)]
+pub enum SyscallWakeupMechanism {
+    Legacy(SyscallCondition),
+    Modern {
+        events: WatchList,
+        resume_fn: Option<ResumeFn>,
+        open_file: Option<OpenFile>,
+    },
 }
 
 pub type SyscallResult = Result<SyscallReg, SyscallError>;
@@ -147,20 +189,22 @@ pub type SyscallResult = Result<SyscallReg, SyscallError>;
 impl From<SyscallReturn> for SyscallResult {
     fn from(r: SyscallReturn) -> Self {
         match r {
-            SyscallReturn::Done(done) => {
-                match crate::utility::syscall::raw_return_value_to_result(i64::from(done.retval)) {
+            SyscallReturn::Done(x) => {
+                match crate::utility::syscall::raw_return_value_to_result(i64::from(x.retval)) {
                     Ok(r) => Ok(r),
-                    Err(e) => Err(SyscallError::Failed(Failed {
+                    Err(e) => Err(SyscallError::Failed {
                         errno: e,
-                        restartable: done.restartable,
-                    })),
+                        restartable: x.restartable,
+                    }),
                 }
             }
             // SAFETY: XXX: We're assuming x.file points to a valid c::LegacyFile.
-            SyscallReturn::BlockFile(x) => Err(SyscallError::Blocked(Blocked {
-                condition: SyscallCondition::new(Trigger::from_legacy_file(x.file, x.state)),
+            SyscallReturn::BlockFile(x) => Err(SyscallError::Blocked {
+                wakeup: SyscallWakeupMechanism::Legacy(SyscallCondition::new(
+                    Trigger::from_legacy_file(x.file, x.state),
+                )),
                 restartable: x.restartable,
-            })),
+            }),
             // SAFETY: XXX: We're assuming x.file points to a valid c::LegacyFile.
             SyscallReturn::BlockFileTimeout(x) => {
                 let mut condition =
@@ -168,10 +212,10 @@ impl From<SyscallReturn> for SyscallResult {
                 let timeout = EmulatedTime::from_c_emutime(x.timeout).unwrap();
                 condition.set_timeout(Some(timeout));
 
-                Err(SyscallError::Blocked(Blocked {
-                    condition,
+                Err(SyscallError::Blocked {
+                    wakeup: SyscallWakeupMechanism::Legacy(condition),
                     restartable: x.restartable,
-                }))
+                })
             }
             SyscallReturn::Native => Err(SyscallError::Native),
         }
@@ -180,22 +224,22 @@ impl From<SyscallReturn> for SyscallResult {
 
 impl From<linux_api::errno::Errno> for SyscallError {
     fn from(e: linux_api::errno::Errno) -> Self {
-        SyscallError::Failed(Failed {
+        SyscallError::Failed {
             errno: e,
             restartable: false,
-        })
+        }
     }
 }
 
 impl From<std::io::Error> for SyscallError {
     fn from(e: std::io::Error) -> Self {
         match std::io::Error::raw_os_error(&e) {
-            Some(e) => SyscallError::Failed(Failed {
+            Some(e) => SyscallError::Failed {
                 // this probably won't panic if rust's io::Error does only return "raw os" error
                 // values
                 errno: Errno::try_from(u16::try_from(e).unwrap()).unwrap(),
                 restartable: false,
-            }),
+            },
             None => {
                 let default = Errno::ENOTSUP;
                 warn!("Mapping error {e} to {default}");
@@ -206,57 +250,90 @@ impl From<std::io::Error> for SyscallError {
 }
 
 impl SyscallError {
-    pub fn new_blocked_on_file(file: File, state: FileState, restartable: bool) -> Self {
-        Self::Blocked(Blocked {
-            condition: SyscallCondition::new(Trigger::from_file(file, state)),
+    pub fn new_blocked_on(events: WatchList, resume_fn: ResumeFn, restartable: bool) -> Self {
+        Self::Blocked {
+            wakeup: SyscallWakeupMechanism::Modern {
+                events,
+                resume_fn: Some(resume_fn),
+                open_file: None,
+            },
             restartable,
-        })
+        }
+    }
+
+    pub fn new_blocked_on_file(file: File, state: FileState, restartable: bool) -> Self {
+        Self::Blocked {
+            wakeup: SyscallWakeupMechanism::Modern {
+                events: WatchList::new().with_signal().with_file(file, state),
+                resume_fn: None,
+                open_file: None,
+            },
+            restartable,
+        }
     }
 
     pub fn new_blocked_on_child(restartable: bool) -> Self {
-        Self::Blocked(Blocked {
-            condition: SyscallCondition::new(Trigger::child()),
+        Self::Blocked {
+            wakeup: SyscallWakeupMechanism::Legacy(SyscallCondition::new(Trigger::child())),
             restartable,
-        })
+        }
     }
 
     pub fn new_blocked_on_futex(futex: FutexRef, restartable: bool) -> Self {
-        Self::Blocked(Blocked {
-            condition: SyscallCondition::new(Trigger::from_futex(futex)),
+        Self::Blocked {
+            wakeup: SyscallWakeupMechanism::Legacy(SyscallCondition::new(Trigger::from_futex(
+                futex,
+            ))),
             restartable,
-        })
+        }
     }
 
     pub fn new_blocked_until(unblock_time: EmulatedTime, restartable: bool) -> Self {
-        Self::Blocked(Blocked {
-            condition: SyscallCondition::new_from_wakeup_time(unblock_time),
+        Self::Blocked {
+            wakeup: SyscallWakeupMechanism::Modern {
+                events: WatchList::new().with_signal().with_timeout(unblock_time),
+                resume_fn: None,
+                open_file: None,
+            },
             restartable,
-        })
+        }
     }
 
     pub fn new_interrupted(restartable: bool) -> Self {
-        Self::Failed(Failed {
+        Self::Failed {
             errno: Errno::EINTR,
             restartable,
-        })
+        }
     }
 
     /// Adds a timeout as a reason a pending syscall could become unblocked.
     /// This call has no effect on Failed or Native error types.
     pub fn with_timeout(mut self, unblock_time: EmulatedTime) -> Self {
-        if let Self::Blocked(x) = &mut self {
-            x.condition.set_timeout(Some(unblock_time));
+        if let Self::Blocked { wakeup, .. } = &mut self {
+            match wakeup {
+                SyscallWakeupMechanism::Legacy(cond) => cond.set_timeout(Some(unblock_time)),
+                SyscallWakeupMechanism::Modern { events, .. } => {
+                    events.push(WatchEvent::Timeout(unblock_time));
+                }
+            }
         }
         self
     }
 
-    /// Holds the file open while the error is in a Blocked state.. This call
+    /// Holds the file open while the error is in a Blocked state. This call
     /// has no effect on Failed or Native error types.
     pub fn with_ofile(mut self, ofile: OpenFile) -> Self {
-        if let Self::Blocked(x) = &mut self {
-            x.condition.set_active_file(ofile);
+        if let Self::Blocked { wakeup, .. } = &mut self {
+            match wakeup {
+                SyscallWakeupMechanism::Legacy(cond) => cond.set_active_file(ofile),
+                SyscallWakeupMechanism::Modern { open_file, .. } => *open_file = Some(ofile),
+            }
         }
         self
+    }
+
+    pub fn has_errno(&self, e: Errno) -> bool {
+        matches!(self, Self::Failed { errno, .. } if *errno == e)
     }
 }
 
