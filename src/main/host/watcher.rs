@@ -11,6 +11,7 @@ use crate::core::work::task::TaskRef;
 use crate::core::worker::Worker;
 use crate::host::descriptor::listener::{StateListenHandle, StateListenerFilter};
 use crate::host::descriptor::{File, FileSignals, FileState, OpenFile};
+use crate::host::futex_table::{Futex, FutexListenHandle};
 use crate::host::host::Host;
 use crate::host::process::ProcessId;
 use crate::host::thread::ThreadId;
@@ -22,6 +23,8 @@ pub enum WatchEvent {
     /// A file event is considered ready when the state of the file intersects
     /// with the state configured here.
     File(File, FileState),
+    /// A futex is always ready when "woken" (when its listener is triggered).
+    Futex(Futex),
     /// An open file event is considered ready when the state of its inner file
     /// intersects with the state configured here.
     OpenFile(OpenFile, FileState),
@@ -44,6 +47,7 @@ pub enum WatchEvent {
 #[derive(Debug)]
 enum Watch {
     File(File, FileState, #[allow(dead_code)] StateListenHandle),
+    Futex(Futex, #[allow(dead_code)] FutexListenHandle),
     OpenFile(OpenFile, FileState, #[allow(dead_code)] StateListenHandle),
     Signal,
     Timeout(EmulatedTime, Timer),
@@ -61,6 +65,7 @@ impl Watch {
                 let ready = file.borrow().state().intersection(*state);
                 (!ready.is_empty()).then_some(WatchEvent::File(file.clone(), ready))
             }
+            Watch::Futex(futex, _) => Some(WatchEvent::Futex(futex.clone())),
             Watch::OpenFile(ofile, state, _) => {
                 let ready = ofile.inner_file().borrow().state().intersection(*state);
                 (!ready.is_empty()).then_some(WatchEvent::OpenFile(ofile.clone(), ready))
@@ -125,6 +130,14 @@ impl WatchList {
         self
     }
 
+    /// Convenience builder function to add a [`WatchEvent::Futex`] to the
+    /// collection. When armed, a notification will be triggered when the futex
+    /// is woken by another thread.
+    pub fn with_futex(mut self, futex: Futex) -> Self {
+        self.push(WatchEvent::Futex(futex));
+        self
+    }
+
     /// Convenience builder function to add a [`WatchEvent::OpenFile`] to the
     /// collection. When armed, a notification will be triggered when any bits
     /// of the given state become ready on the given file.
@@ -186,6 +199,10 @@ impl WatchList {
                         move |_, _, _, _| Inner::notified(&weak, i),
                     );
                     Watch::File(file, state, handle)
+                }
+                WatchEvent::Futex(futex) => {
+                    let handle = futex.add_oneshot_listener(move |_| Inner::notified(&weak, i));
+                    Watch::Futex(futex, handle)
                 }
                 WatchEvent::OpenFile(ofile, state) => {
                     let handle = ofile.inner_file().borrow_mut().add_listener(

@@ -5,8 +5,7 @@ use shadow_shim_helper_rs::simulation_time::SimulationTime;
 use shadow_shim_helper_rs::syscall_types::ForeignPtr;
 
 use crate::core::worker::Worker;
-use crate::cshadow as c;
-use crate::host::futex_table::FutexRef;
+use crate::host::futex_table::Futex;
 use crate::host::syscall::handler::{SyscallContext, SyscallHandler};
 use crate::host::syscall::type_formatting::SyscallNonDeterministicArg;
 use crate::host::syscall::types::SyscallError;
@@ -111,17 +110,19 @@ impl SyscallHandler {
             return 0;
         };
 
-        log::trace!("Found futex {:p} at futex addr {ptr:p}", futex.ptr());
+        log::trace!("Found futex for futex addr {ptr:p}");
 
         if num_wakeups == 0 {
             return 0;
         }
 
         log::trace!("Futex trying to perform {num_wakeups} wakeups");
-        let num_woken = futex.wake(num_wakeups);
+        let num_woken = futex.notify_many_listeners(num_wakeups as usize);
         log::trace!("Futex was able to perform {num_woken}/{num_wakeups} wakeups");
 
-        num_woken
+        // It should never wake more than we asked it to; num_wakeups is a u32
+        // so num_woken should always fit in a u32 too.
+        u32::try_from(num_woken).unwrap()
     }
 
     fn futex_wait_helper(
@@ -184,6 +185,13 @@ impl SyscallHandler {
             }
 
             // dynamically clean up the futex if needed
+            // TODO: I think there is a bug here: it is possible that the
+            // listener has not been removed prior to arriving here (e.g., if
+            // the listener was triggered because of a timeout and the futex
+            // listen handle was not dropped yet). In general, it would be more
+            // robust if a futex was guaranteed to remove itself from the table
+            // when it's last reference was dropped, and then we don't need to
+            // rely on checking the listener count at exactly the right time.
             if futex.listener_count() == 0 {
                 log::trace!("Dynamically freed a futex object for futex addr {ptr:p}");
                 table.remove(ptr).expect("futex disappeared");
@@ -198,9 +206,7 @@ impl SyscallHandler {
             None => {
                 log::trace!("Dynamically created a new futex object for futex addr {ptr:p}");
 
-                let futex = unsafe { c::futex_new(ptr) };
-                assert!(!futex.is_null());
-                let futex = unsafe { FutexRef::new(futex) };
+                let futex = Futex::new(ptr);
 
                 table
                     .add(futex.clone())
@@ -216,22 +222,20 @@ impl SyscallHandler {
             if timeout.is_some() { "with" } else { "without" },
         );
 
-        let rv = SyscallError::new_blocked_on_futex(futex, /* restartable= */ true);
-
-        if let Some(timeout) = timeout {
+        let timeout = timeout.map(|t| {
             let now = Worker::current_time().unwrap();
-            let timeout = match timeout_type {
-                TimeoutType::Relative => now + timeout,
-                TimeoutType::Absolute => EmulatedTime::UNIX_EPOCH + timeout,
+            let abs_timeout = match timeout_type {
+                TimeoutType::Relative => now + t,
+                TimeoutType::Absolute => EmulatedTime::UNIX_EPOCH + t,
             };
 
             // handle if the timeout has already expired
-            let timeout = std::cmp::max(timeout, now);
+            std::cmp::max(abs_timeout, now)
+        });
 
-            Err(rv.with_timeout(timeout))
-        } else {
-            Err(rv)
-        }
+        Err(SyscallError::new_blocked_on_futex(
+            futex, timeout, /* restartable= */ true,
+        ))
     }
 
     log_syscall!(

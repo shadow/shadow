@@ -11,7 +11,7 @@ use shadow_shim_helper_rs::syscall_types::{ForeignPtr, SyscallReg};
 
 use crate::cshadow as c;
 use crate::host::descriptor::{File, FileState, OpenFile};
-use crate::host::futex_table::FutexRef;
+use crate::host::futex_table::Futex;
 use crate::host::syscall::Trigger;
 use crate::host::syscall::condition::SyscallCondition;
 use crate::host::syscall::handler::SyscallContext;
@@ -279,11 +279,22 @@ impl SyscallError {
         }
     }
 
-    pub fn new_blocked_on_futex(futex: FutexRef, restartable: bool) -> Self {
+    pub fn new_blocked_on_futex(
+        futex: Futex,
+        until: Option<EmulatedTime>,
+        restartable: bool,
+    ) -> Self {
+        let mut events = WatchList::new().with_signal().with_futex(futex);
+        if let Some(t) = until {
+            events = events.with_timeout(t);
+        }
+
         Self::Blocked {
-            wakeup: SyscallWakeupMechanism::Legacy(SyscallCondition::new(Trigger::from_futex(
-                futex,
-            ))),
+            wakeup: SyscallWakeupMechanism::Modern {
+                events,
+                resume_fn: None,
+                open_file: None,
+            },
             restartable,
         }
     }

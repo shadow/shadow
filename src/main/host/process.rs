@@ -339,7 +339,7 @@ impl RunnableProcess {
                 .physical_address(clear_child_tid_pvp.cast::<()>());
 
             if let Some(futex) = futexes.get(addr) {
-                futex.wake(1);
+                futex.notify_many_listeners(1);
             }
         }
     }

@@ -2,8 +2,7 @@ use linux_api::syscall::SyscallNum;
 use shadow_shim_helper_rs::shadow_syscalls::ShadowSyscallNum;
 
 use crate::cshadow as c;
-use crate::host::descriptor::{File, FileState};
-use crate::host::futex_table::FutexRef;
+use crate::host::descriptor::FileState;
 
 pub mod condition;
 pub mod formatter;
@@ -34,16 +33,6 @@ impl From<Trigger> for c::Trigger {
 }
 
 impl Trigger {
-    pub fn from_file(file: File, state: FileState) -> Self {
-        let file_ptr = Box::into_raw(Box::new(file));
-
-        Self(c::Trigger {
-            type_: c::_TriggerType_TRIGGER_FILE,
-            object: c::TriggerObject { as_file: file_ptr },
-            state,
-        })
-    }
-
     pub fn from_legacy_file(file: *mut c::LegacyFile, state: FileState) -> Self {
         Self(c::Trigger {
             type_: c::_TriggerType_TRIGGER_DESCRIPTOR,
@@ -51,16 +40,6 @@ impl Trigger {
                 as_legacy_file: file,
             },
             state,
-        })
-    }
-
-    pub fn from_futex(futex: FutexRef) -> Self {
-        let futex = futex.into_c_ptr();
-
-        Self(c::Trigger {
-            type_: c::_TriggerType_TRIGGER_FUTEX,
-            object: c::TriggerObject { as_futex: futex },
-            state: FileState::FUTEX_WAKEUP,
         })
     }
 
