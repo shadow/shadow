@@ -11,7 +11,7 @@ use crate::core::work::task::TaskRef;
 use crate::core::worker::Worker;
 use crate::host::descriptor::listener::{StateListenHandle, StateListenerFilter};
 use crate::host::descriptor::{File, FileSignals, FileState, OpenFile};
-use crate::host::futex_table::{Futex, FutexListenHandle};
+use crate::host::futex::{Futex, FutexListenHandle};
 use crate::host::host::Host;
 use crate::host::process::ProcessId;
 use crate::host::thread::ThreadId;

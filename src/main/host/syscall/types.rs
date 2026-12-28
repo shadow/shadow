@@ -11,7 +11,7 @@ use shadow_shim_helper_rs::syscall_types::{ForeignPtr, SyscallReg};
 
 use crate::cshadow as c;
 use crate::host::descriptor::{File, FileState, OpenFile};
-use crate::host::futex_table::Futex;
+use crate::host::futex::Futex;
 use crate::host::syscall::Trigger;
 use crate::host::syscall::condition::SyscallCondition;
 use crate::host::syscall::handler::SyscallContext;

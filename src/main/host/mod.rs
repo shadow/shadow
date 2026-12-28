@@ -8,7 +8,7 @@ pub mod context;
 pub mod cpu;
 pub mod descriptor;
 pub mod fcntl_lock_table;
-pub mod futex_table;
+mod futex;
 #[allow(clippy::module_inception)]
 pub mod host;
 pub mod managed_thread;
