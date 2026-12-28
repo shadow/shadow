@@ -5,8 +5,7 @@ use shadow_shim_helper_rs::simulation_time::SimulationTime;
 use shadow_shim_helper_rs::syscall_types::ForeignPtr;
 
 use crate::core::worker::Worker;
-use crate::cshadow as c;
-use crate::host::futex_table::FutexRef;
+use crate::host::futex::Futex;
 use crate::host::syscall::handler::{SyscallContext, SyscallHandler};
 use crate::host::syscall::type_formatting::SyscallNonDeterministicArg;
 use crate::host::syscall::types::SyscallError;
@@ -104,24 +103,26 @@ impl SyscallHandler {
 
         // lookup the futex in the futex table
         let table = ctx.objs.host.futextable_borrow();
-        let futex = table.get(ptr);
+        let futex = table.get_cloned(ptr);
 
         let Some(futex) = futex else {
             log::trace!("No futex found at futex addr {ptr:p}");
             return 0;
         };
 
-        log::trace!("Found futex {:p} at futex addr {ptr:p}", futex.ptr());
+        log::trace!("Found futex for futex addr {ptr:p}");
 
         if num_wakeups == 0 {
             return 0;
         }
 
         log::trace!("Futex trying to perform {num_wakeups} wakeups");
-        let num_woken = futex.wake(num_wakeups);
+        let num_woken = futex.notify_many_listeners(num_wakeups as usize);
         log::trace!("Futex was able to perform {num_woken}/{num_wakeups} wakeups");
 
-        num_woken
+        // It should never wake more than we asked it to; num_wakeups is a u32
+        // so num_woken should always fit in a u32 too.
+        u32::try_from(num_woken).unwrap()
     }
 
     fn futex_wait_helper(
@@ -159,10 +160,10 @@ impl SyscallHandler {
 
         // check if we already have a futex
         let mut table = ctx.objs.host.futextable_borrow_mut();
-        let futex = table.get(ptr);
+        let futex = table.get_cloned(ptr);
 
         if ctx.was_pending() {
-            let futex = futex.expect("syscall was blocked, but there wasn't an existing futex");
+            let _ = futex.expect("syscall was blocked, but there wasn't an existing futex");
 
             let result;
 
@@ -183,24 +184,16 @@ impl SyscallHandler {
                 result = Ok(0);
             }
 
-            // dynamically clean up the futex if needed
-            if futex.listener_count() == 0 {
-                log::trace!("Dynamically freed a futex object for futex addr {ptr:p}");
-                table.remove(ptr).expect("futex disappeared");
-            }
-
             return result.map_err(Into::into);
         }
 
         // we'll need to block; dynamically create a futex if one does not yet exist
         let futex = match futex {
-            Some(x) => x.clone(),
+            Some(x) => x,
             None => {
                 log::trace!("Dynamically created a new futex object for futex addr {ptr:p}");
 
-                let futex = unsafe { c::futex_new(ptr) };
-                assert!(!futex.is_null());
-                let futex = unsafe { FutexRef::new(futex) };
+                let futex = Futex::new(ptr);
 
                 table
                     .add(futex.clone())
@@ -216,22 +209,20 @@ impl SyscallHandler {
             if timeout.is_some() { "with" } else { "without" },
         );
 
-        let rv = SyscallError::new_blocked_on_futex(futex, /* restartable= */ true);
-
-        if let Some(timeout) = timeout {
+        let timeout = timeout.map(|t| {
             let now = Worker::current_time().unwrap();
-            let timeout = match timeout_type {
-                TimeoutType::Relative => now + timeout,
-                TimeoutType::Absolute => EmulatedTime::UNIX_EPOCH + timeout,
+            let abs_timeout = match timeout_type {
+                TimeoutType::Relative => now + t,
+                TimeoutType::Absolute => EmulatedTime::UNIX_EPOCH + t,
             };
 
             // handle if the timeout has already expired
-            let timeout = std::cmp::max(timeout, now);
+            std::cmp::max(abs_timeout, now)
+        });
 
-            Err(rv.with_timeout(timeout))
-        } else {
-            Err(rv)
-        }
+        Err(SyscallError::new_blocked_on_futex(
+            futex, timeout, /* restartable= */ true,
+        ))
     }
 
     log_syscall!(

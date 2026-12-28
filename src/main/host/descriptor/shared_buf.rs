@@ -161,7 +161,7 @@ impl SharedBuf {
         notify_fn: impl Fn(BufferState, BufferSignals, &mut CallbackQueue) + Send + Sync + 'static,
     ) -> BufferHandle {
         self.event_source
-            .add_listener(move |(state, changed, signals), cb_queue| {
+            .add_persistent_listener(move |(state, changed, signals), cb_queue| {
                 // true if any of the bits we're monitoring have changed
                 let flipped = monitoring_state.intersects(changed);
 
@@ -229,7 +229,7 @@ impl SharedBuf {
         }
 
         self.event_source
-            .notify_listeners((self.state, states_changed, signals), cb_queue);
+            .notify_all_listeners((self.state, states_changed, signals), cb_queue);
     }
 }
 

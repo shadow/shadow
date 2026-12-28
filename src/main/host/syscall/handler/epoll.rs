@@ -383,10 +383,7 @@ impl SyscallHandler {
 
         // Return immediately if we were already blocked for a while and still have no events.
         // Condition will only exist after a wakeup.
-        if let Some(cond) = &ctx.pending_cond
-            && let Some(abs_timeout) = cond.timeout()
-            && Worker::current_time().unwrap() >= abs_timeout
-        {
+        if ctx.did_timeout_expire() {
             log::trace!("No events are ready on epoll {epfd} and the timeout expired");
             return Ok(0);
         }

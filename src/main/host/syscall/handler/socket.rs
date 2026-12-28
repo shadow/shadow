@@ -203,13 +203,8 @@ impl SyscallHandler {
     ) -> Result<libc::ssize_t, SyscallError> {
         // if we were previously blocked, get the active file from the last syscall handler
         // invocation since it may no longer exist in the descriptor table
-        let file = ctx
-            .pending_cond
-            .as_ref()
-            // if this was for a C descriptor, then there won't be an active file object
-            .and_then(|x| x.active_file().cloned());
-
-        let file = match file {
+        // if this was for a C descriptor, then there won't be an active file object
+        let file = match ctx.pending_file() {
             // we were previously blocked, so re-use the file from the previous syscall invocation
             Some(x) => x,
             // get the file from the descriptor table, or return early if it doesn't exist
@@ -252,7 +247,7 @@ impl SyscallHandler {
             Socket::sendmsg(socket, args, &mut mem, &net_ns, &mut *rng, cb_queue)
         });
 
-        if result == Err(Errno::EPIPE.into())
+        if matches!(&result, Err(e) if e.has_errno(Errno::EPIPE))
             && !MsgFlags::from_bits_retain(flags).contains(MsgFlags::MSG_NOSIGNAL)
             && Self::file_raises_sigpipe(file.inner_file())
         {
@@ -278,13 +273,8 @@ impl SyscallHandler {
     ) -> Result<libc::ssize_t, SyscallError> {
         // if we were previously blocked, get the active file from the last syscall handler
         // invocation since it may no longer exist in the descriptor table
-        let file = ctx
-            .pending_cond
-            .as_ref()
-            // if this was for a C descriptor, then there won't be an active file object
-            .and_then(|x| x.active_file().cloned());
-
-        let file = match file {
+        // if this was for a C descriptor, then there won't be an active file object
+        let file = match ctx.pending_file() {
             // we were previously blocked, so re-use the file from the previous syscall invocation
             Some(x) => x,
             // get the file from the descriptor table, or return early if it doesn't exist
@@ -322,7 +312,7 @@ impl SyscallHandler {
             Socket::sendmsg(socket, args, &mut mem, &net_ns, &mut *rng, cb_queue)
         });
 
-        if result == Err(Errno::EPIPE.into())
+        if matches!(&result, Err(e) if e.has_errno(Errno::EPIPE))
             && !MsgFlags::from_bits_retain(flags).contains(MsgFlags::MSG_NOSIGNAL)
             && Self::file_raises_sigpipe(file.inner_file())
         {
@@ -354,13 +344,8 @@ impl SyscallHandler {
     ) -> Result<libc::ssize_t, SyscallError> {
         // if we were previously blocked, get the active file from the last syscall handler
         // invocation since it may no longer exist in the descriptor table
-        let file = ctx
-            .pending_cond
-            .as_ref()
-            // if this was for a C descriptor, then there won't be an active file object
-            .and_then(|x| x.active_file().cloned());
-
-        let file = match file {
+        // if this was for a C descriptor, then there won't be an active file object
+        let file = match ctx.pending_file() {
             // we were previously blocked, so re-use the file from the previous syscall invocation
             Some(x) => x,
             // get the file from the descriptor table, or return early if it doesn't exist
@@ -428,13 +413,8 @@ impl SyscallHandler {
     ) -> Result<libc::ssize_t, SyscallError> {
         // if we were previously blocked, get the active file from the last syscall handler
         // invocation since it may no longer exist in the descriptor table
-        let file = ctx
-            .pending_cond
-            .as_ref()
-            // if this was for a C descriptor, then there won't be an active file object
-            .and_then(|x| x.active_file().cloned());
-
-        let file = match file {
+        // if this was for a C descriptor, then there won't be an active file object
+        let file = match ctx.pending_file() {
             // we were previously blocked, so re-use the file from the previous syscall invocation
             Some(x) => x,
             // get the file from the descriptor table, or return early if it doesn't exist
@@ -634,13 +614,8 @@ impl SyscallHandler {
     ) -> Result<DescriptorHandle, SyscallError> {
         // if we were previously blocked, get the active file from the last syscall handler
         // invocation since it may no longer exist in the descriptor table
-        let file = ctx
-            .pending_cond
-            .as_ref()
-            // if this was for a C descriptor, then there won't be an active file object
-            .and_then(|x| x.active_file().cloned());
-
-        let file = match file {
+        // if this was for a C descriptor, then there won't be an active file object
+        let file = match ctx.pending_file() {
             // we were previously blocked, so re-use the file from the previous syscall invocation
             Some(x) => x,
             // get the file from the descriptor table, or return early if it doesn't exist
@@ -676,13 +651,8 @@ impl SyscallHandler {
     ) -> Result<DescriptorHandle, SyscallError> {
         // if we were previously blocked, get the active file from the last syscall handler
         // invocation since it may no longer exist in the descriptor table
-        let file = ctx
-            .pending_cond
-            .as_ref()
-            // if this was for a C descriptor, then there won't be an active file object
-            .and_then(|x| x.active_file().cloned());
-
-        let file = match file {
+        // if this was for a C descriptor, then there won't be an active file object
+        let file = match ctx.pending_file() {
             // we were previously blocked, so re-use the file from the previous syscall invocation
             Some(x) => x,
             // get the file from the descriptor table, or return early if it doesn't exist
@@ -732,7 +702,7 @@ impl SyscallHandler {
         let file_status = socket.borrow().status();
 
         // if the syscall would block and it's a blocking descriptor
-        if result.as_ref().err() == Some(&Errno::EWOULDBLOCK.into())
+        if matches!(&result, Err(e) if e.has_errno(Errno::EWOULDBLOCK))
             && !file_status.contains(FileStatus::O_NONBLOCK)
         {
             return Err(SyscallError::new_blocked_on_file(
@@ -796,13 +766,8 @@ impl SyscallHandler {
     ) -> Result<(), SyscallError> {
         // if we were previously blocked, get the active file from the last syscall handler
         // invocation since it may no longer exist in the descriptor table
-        let file = ctx
-            .pending_cond
-            .as_ref()
-            // if this was for a C descriptor, then there won't be an active file object
-            .and_then(|x| x.active_file().cloned());
-
-        let file = match file {
+        // if this was for a C descriptor, then there won't be an active file object
+        let file = match ctx.pending_file() {
             // we were previously blocked, so re-use the file from the previous syscall invocation
             Some(x) => x,
             // get the file from the descriptor table, or return early if it doesn't exist
