@@ -338,7 +338,7 @@ impl RunnableProcess {
                 .common
                 .physical_address(clear_child_tid_pvp.cast::<()>());
 
-            if let Some(futex) = futexes.get(addr) {
+            if let Some(futex) = futexes.get_cloned(addr) {
                 futex.notify_many_listeners(1);
             }
         }

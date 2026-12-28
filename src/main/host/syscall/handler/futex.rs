@@ -103,7 +103,7 @@ impl SyscallHandler {
 
         // lookup the futex in the futex table
         let table = ctx.objs.host.futextable_borrow();
-        let futex = table.get(ptr);
+        let futex = table.get_cloned(ptr);
 
         let Some(futex) = futex else {
             log::trace!("No futex found at futex addr {ptr:p}");
@@ -160,10 +160,10 @@ impl SyscallHandler {
 
         // check if we already have a futex
         let mut table = ctx.objs.host.futextable_borrow_mut();
-        let futex = table.get(ptr);
+        let futex = table.get_cloned(ptr);
 
         if ctx.was_pending() {
-            let futex = futex.expect("syscall was blocked, but there wasn't an existing futex");
+            let _ = futex.expect("syscall was blocked, but there wasn't an existing futex");
 
             let result;
 
@@ -184,25 +184,12 @@ impl SyscallHandler {
                 result = Ok(0);
             }
 
-            // dynamically clean up the futex if needed
-            // TODO: I think there is a bug here: it is possible that the
-            // listener has not been removed prior to arriving here (e.g., if
-            // the listener was triggered because of a timeout and the futex
-            // listen handle was not dropped yet). In general, it would be more
-            // robust if a futex was guaranteed to remove itself from the table
-            // when it's last reference was dropped, and then we don't need to
-            // rely on checking the listener count at exactly the right time.
-            if futex.listener_count() == 0 {
-                log::trace!("Dynamically freed a futex object for futex addr {ptr:p}");
-                table.remove(ptr).expect("futex disappeared");
-            }
-
             return result.map_err(Into::into);
         }
 
         // we'll need to block; dynamically create a futex if one does not yet exist
         let futex = match futex {
-            Some(x) => x.clone(),
+            Some(x) => x,
             None => {
                 log::trace!("Dynamically created a new futex object for futex addr {ptr:p}");
 
