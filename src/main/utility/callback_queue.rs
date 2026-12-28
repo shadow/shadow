@@ -172,14 +172,6 @@ impl<T> EventSource<T> {
         }
     }
 
-    /// Deprecated: use `add_persistent_listener` which is equivalent.
-    pub fn add_listener(
-        &mut self,
-        notify_fn: impl Fn(T, &mut CallbackQueue) + Send + Sync + 'static,
-    ) -> Handle<T> {
-        self.add_persistent_listener(notify_fn)
-    }
-
     /// Adds a listener (a callback function) that will be called when an event
     /// occurs on this source (i.e., one of its `notify_*_listeners` functions
     /// is called).
@@ -240,11 +232,6 @@ impl<T> Default for EventSource<T> {
 }
 
 impl<T: Copy + 'static> EventSource<T> {
-    /// Deprecated: use `notify_all_listeners` which is equivalent.
-    pub fn notify_listeners(&mut self, message: T, cb_queue: &mut CallbackQueue) {
-        self.notify_all_listeners(message, cb_queue);
-    }
-
     /// Notify registered listeners that an event has occurred on this source by
     /// queuing their callback function invocations in the callback queue.
     ///
@@ -376,17 +363,17 @@ mod tests {
 
         let mut source = EventSource::new();
 
-        let handle = source.add_listener(move |inc, _| {
+        let handle = source.add_persistent_listener(move |inc, _| {
             *counter_clone.borrow_mut() += inc;
         });
 
-        CallbackQueue::queue_and_run(|queue| source.notify_listeners(1, queue));
-        CallbackQueue::queue_and_run(|queue| source.notify_listeners(3, queue));
+        CallbackQueue::queue_and_run(|queue| source.notify_all_listeners(1, queue));
+        CallbackQueue::queue_and_run(|queue| source.notify_all_listeners(3, queue));
 
         handle.stop_listening();
 
-        CallbackQueue::queue_and_run(|queue| source.notify_listeners(5, queue));
-        CallbackQueue::queue_and_run(|queue| source.notify_listeners(7, queue));
+        CallbackQueue::queue_and_run(|queue| source.notify_all_listeners(5, queue));
+        CallbackQueue::queue_and_run(|queue| source.notify_all_listeners(7, queue));
 
         assert_eq!(*counter.borrow(), 4);
     }

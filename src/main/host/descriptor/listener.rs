@@ -77,10 +77,11 @@ impl LegacyListenerHelper {
         // this will ref the pointer and unref it when the closure is dropped
         let ptr_wrapper = LegacyListener::new(ptr);
 
-        let handle =
-            event_source.add_listener(move |(state, changed, _signals), _cb_queue| unsafe {
+        let handle = event_source.add_persistent_listener(
+            move |(state, changed, _signals), _cb_queue| unsafe {
                 c::statuslistener_onStatusChanged(ptr_wrapper.ptr(), state, changed)
-            });
+            },
+        );
 
         // use a usize as the key so we don't accidentally deref the pointer
         self.handles.push((unsafe { ptr.ptr() } as usize, handle));
@@ -125,7 +126,7 @@ impl StateEventSource {
         + 'static,
     ) -> StateListenHandle {
         self.inner
-            .add_listener(move |(state, changed, signals), cb_queue| {
+            .add_persistent_listener(move |(state, changed, signals), cb_queue| {
                 // true if any of the bits we're monitoring have changed
                 let flipped = monitoring_state.intersects(changed);
 
@@ -172,7 +173,7 @@ impl StateEventSource {
         cb_queue: &mut CallbackQueue,
     ) {
         self.inner
-            .notify_listeners((state, changed, signals), cb_queue)
+            .notify_all_listeners((state, changed, signals), cb_queue);
     }
 }
 
