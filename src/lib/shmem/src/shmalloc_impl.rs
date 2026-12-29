@@ -549,6 +549,13 @@ impl FreelistAllocator {
             alloc_alignment,
         );
 
+        // If the allocation doesn't fit in a new chunk either, then it's too large for any chunk.
+        assert!(
+            !block.is_null(),
+            "Allocation of {alloc_nbytes} bytes doesn't fit in a chunk of {} bytes",
+            self.chunk_nbytes,
+        );
+
         let block_p = block as *mut u8;
 
         let block_end = unsafe {
@@ -563,7 +570,6 @@ impl FreelistAllocator {
             (*self.first_chunk).data_cur = data_cur as u32;
         }
 
-        assert!(!block.is_null());
         let (p, _) = unsafe { (*block).get_block_data_range() };
         assert!(p.align_offset(alloc_alignment) == 0);
 

@@ -434,6 +434,16 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore)]
+    #[should_panic(expected = "doesn't fit in a chunk")]
+    fn allocation_larger_than_chunk() {
+        // Chunks are 8 MiB. Use the internal allocator so that we don't need a value of this size on
+        // the stack.
+        register_teardown();
+        SHMALLOC.lock().internal.alloc(9 * 1024 * 1024, 1);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
     fn round_trip_through_serializer() {
         type T = i32;
         let x: T = 42;
