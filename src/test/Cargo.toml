@@ -139,6 +139,10 @@ name = "test_unaligned"
 path = "memory/test_unaligned.rs"
 
 [[bin]]
+name = "test_mlock"
+path = "memory/test_mlock.rs"
+
+[[bin]]
 name = "test_eventfd"
 path = "eventfd/test_eventfd.rs"
 
