@@ -10,7 +10,7 @@ use crate::host::descriptor::File;
 use crate::host::descriptor::socket::Socket;
 use crate::host::descriptor::socket::inet::InetSocket;
 use crate::host::descriptor::socket::unix::UnixSocketType;
-use crate::host::process::Process;
+use crate::host::process::{Process, ProcessId};
 use crate::host::syscall::handler::{SyscallContext, SyscallHandler, ThreadContext};
 use crate::host::thread::{Thread, ThreadInterruptError};
 
@@ -39,21 +39,13 @@ impl SyscallHandler {
         } else if pid == 0 {
             // kill(2): If pid equals 0, then sig is sent to every process in the process group of
             // the calling process.
-            //
-            // Currently every emulated process is in its own process group.
-            //
-            // FIXME: The above comment is no longer true since implementing fork(). See
-            // https://github.com/shadow/shadow/issues/3315
-            ctx.objs.process.id()
+            return Self::signal_process_group(ctx.objs, ctx.objs.process.group_id(), sig);
         } else if pid < -1 {
             // kill(2): If pid is less than -1, then sig is sent to every process in the process
             // group whose ID is -pid.
-            //
-            // Currently every emulated process is in its own process group, where pgid=pid.
-            //
-            // FIXME: The above comment is no longer true since implementing fork(). See
-            // https://github.com/shadow/shadow/issues/3315
-            (-pid).try_into().or(Err(Errno::ESRCH))?
+            let pgid = pid.checked_neg().ok_or(Errno::ESRCH)?;
+            let pgid = pgid.try_into().or(Err(Errno::ESRCH))?;
+            return Self::signal_process_group(ctx.objs, pgid, sig);
         } else {
             pid.try_into().or(Err(Errno::ESRCH))?
         };
@@ -65,6 +57,34 @@ impl SyscallHandler {
         let target_process = &*target_process.borrow(ctx.objs.host.root());
 
         Self::signal_process(ctx.objs, target_process, sig)
+    }
+
+    /// Send a signal to every process in the process group `pgid` from the thread and process in
+    /// `objs`. A signal of 0 only checks that the group exists.
+    fn signal_process_group(
+        objs: &ThreadContext,
+        pgid: ProcessId,
+        signal: std::ffi::c_int,
+    ) -> Result<(), Errno> {
+        let processes = objs.host.processes_borrow();
+        let mut members = processes
+            .values()
+            .map(|process| process.borrow(objs.host.root()))
+            .filter(|process| process.group_id() == pgid)
+            .peekable();
+
+        if members.peek().is_none() {
+            log::debug!("Process group {pgid} not found");
+            return Err(Errno::ESRCH);
+        }
+
+        for process in members {
+            // This only fails for an unsupported signal number, so either every process is signaled
+            // or none is.
+            Self::signal_process(objs, &process, signal)?;
+        }
+
+        Ok(())
     }
 
     /// Send a signal to `target_process` from the thread and process in `objs`. A signal of 0 will

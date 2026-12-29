@@ -7,6 +7,7 @@ use std::os::unix::prelude::OsStrExt;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use libc::{CLD_EXITED, c_int, c_void, siginfo_t};
 use linux_api::errno::Errno;
@@ -1304,6 +1305,69 @@ fn test_clone_clear_sighand(set_clear_sighand: bool) -> anyhow::Result<()> {
     })
 }
 
+/// Validate that `killfn`, which sends SIGUSR1 to the caller's process group, signals every process
+/// in that group and no others.
+fn test_killfn_signals_own_group(killfn: impl FnOnce()) -> anyhow::Result<()> {
+    run_test_in_subprocess(|| {
+        static HANDLED: AtomicU32 = AtomicU32::new(0);
+        extern "C" fn handler(_signo: c_int) {
+            HANDLED.fetch_add(1, Ordering::Relaxed);
+        }
+
+        // Unless they're killed, the children exit normally once we drop `writer`.
+        let (reader, writer) = rustix::pipe::pipe().unwrap();
+        let [same_group, other_group] =
+            [(); 2].map(|()| match unsafe { linux_api::sched::fork() }.unwrap() {
+                CloneResult::CallerIsChild => {
+                    unsafe { libc::close(writer.as_raw_fd()) };
+                    assert_eq!(rustix::io::read(&reader, &mut [0]), Ok(0));
+                    unsafe { libc::exit(0) };
+                }
+                CloneResult::CallerIsParent(pid) => {
+                    nix::unistd::Pid::from_raw(pid.as_raw_nonzero().get())
+                }
+            });
+
+        // Join a new process group to avoid interference with other tests. `same_group` leads it, so
+        // our pid isn't the ID of the group.
+        assert_eq!(unsafe { libc::setpgid(same_group.as_raw(), 0) }, 0);
+        assert_eq!(unsafe { libc::setpgid(0, same_group.as_raw()) }, 0);
+        assert_eq!(unsafe { libc::setpgid(other_group.as_raw(), 0) }, 0);
+
+        // Install the handler after forking, so that the signal still kills the children.
+        let signal = nix::sys::signal::SIGUSR1;
+        unsafe { nix::sys::signal::signal(signal, SigHandler::Handler(handler)) }.unwrap();
+
+        killfn();
+
+        // Our own signal is delivered before `kill` returns.
+        assert_eq!(HANDLED.load(Ordering::Relaxed), 1);
+
+        drop(writer);
+        assert_eq!(
+            nix::sys::wait::waitpid(same_group, None).unwrap(),
+            nix::sys::wait::WaitStatus::Signaled(same_group, signal, false)
+        );
+        assert_eq!(
+            nix::sys::wait::waitpid(other_group, None).unwrap(),
+            nix::sys::wait::WaitStatus::Exited(other_group, 0)
+        );
+    })
+}
+
+fn test_kill_nonexistent_group() -> anyhow::Result<()> {
+    run_test_in_subprocess(|| {
+        // We're still in our parent's process group, so our pid isn't the ID of a group.
+        // `i32::MIN` can't be negated.
+        for pid in [-unsafe { libc::getpid() }, i32::MIN] {
+            assert_eq!(
+                nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), nix::sys::signal::SIGTERM),
+                Err(nix::errno::Errno::ESRCH)
+            );
+        }
+    })
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     // FIXME: take as a command-line arg
     let python_path = Path::new("/usr/bin/python3");
@@ -1359,6 +1423,31 @@ fn main() -> Result<(), Box<dyn Error>> {
     tests.push(ShadowTest::new(
         stringify!(test_child_change_group),
         test_child_change_group,
+        all_envs.clone(),
+    ));
+    tests.push(ShadowTest::new(
+        "test_killfn_signals_own_group:kill",
+        || {
+            test_killfn_signals_own_group(|| {
+                nix::sys::signal::kill(nix::unistd::Pid::from_raw(0), nix::sys::signal::SIGUSR1)
+                    .unwrap();
+            })
+        },
+        all_envs.clone(),
+    ));
+    tests.push(ShadowTest::new(
+        "test_killfn_signals_own_group:killpg",
+        || {
+            test_killfn_signals_own_group(|| {
+                nix::sys::signal::killpg(nix::unistd::getpgrp(), nix::sys::signal::SIGUSR1)
+                    .unwrap();
+            })
+        },
+        all_envs.clone(),
+    ));
+    tests.push(ShadowTest::new(
+        stringify!(test_kill_nonexistent_group),
+        test_kill_nonexistent_group,
         all_envs.clone(),
     ));
 
