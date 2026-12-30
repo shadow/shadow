@@ -7,6 +7,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <inttypes.h>
+#include <linux/audit.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <signal.h>
@@ -160,12 +161,19 @@ void shim_seccomp_init() {
         panic("bad end");
     }
 
+    // Linux sets seccomp_data.instruction_pointer from KSTK_EIP, which points
+    // to the instruction immediately after the 2-byte `syscall` instruction.
+    // A syscall instruction inside [TEXT_START, TEXT_END) therefore produces
+    // an instruction_pointer in [TEXT_START + SIZEOF_SYSCALL_INSN, TEXT_END].
+    uintptr_t ip_start = (uintptr_t)TEXT_START + SIZEOF_SYSCALL_INSN;
+    uintptr_t ip_end = (uintptr_t)TEXT_END;
+
     // We break text start and end addresses into high and low 32 bit
     // values for use in 32 bit seccomp filter operations.
-    uint32_t text_start_high = (uintptr_t)TEXT_START >> 32;
-    uint32_t text_start_low = (uintptr_t)TEXT_START;
-    uint32_t text_end_high = (uintptr_t)TEXT_END >> 32;
-    uint32_t text_end_low = (uintptr_t)TEXT_END;
+    uint32_t text_start_high = ip_start >> 32;
+    uint32_t text_start_low = (uint32_t)ip_start;
+    uint32_t text_end_high = ip_end >> 32;
+    uint32_t text_end_low = (uint32_t)ip_end;
 
     /* A bpf program to be loaded as a `seccomp` filter. Unfortunately the
      * documentation for how to write this is pretty sparse. There's a useful
@@ -187,6 +195,11 @@ void shim_seccomp_init() {
      * https://www.kernel.org/doc./html/latest/admin-guide/syscall-user-dispatch.html
      */
     struct sock_filter filter[] = {
+        /* Validate native x86_64 ABI before matching SYS_rt_sigreturn (nr=15),
+         * so 32-bit int 0x80 __NR_chmod (nr=15) cannot bypass trapping. */
+        BPF_STMT(BPF_LD + BPF_W + BPF_ABS, offsetof(struct seccomp_data, arch)),
+        BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, AUDIT_ARCH_X86_64, /*true-skip=*/0, /*false-skip=*/3),
+
         /* accumulator := syscall number */
         BPF_STMT(BPF_LD + BPF_W + BPF_ABS, offsetof(struct seccomp_data, nr)),
 
@@ -240,13 +253,13 @@ void shim_seccomp_init() {
                  /*true-skip=*/0, /*false-skip=*/1),
         BPF_STMT(BPF_RET + BPF_K, SECCOMP_RET_TRAP),
 
-        /* if (IP_high == text_end_high && IP_low >= text_end_low) trap; */
+        /* if (IP_high == text_end_high && IP_low > text_end_low) trap; */
         BPF_STMT(BPF_LD + BPF_W + BPF_ABS,
                  offsetof(struct seccomp_data, instruction_pointer) + sizeof(int32_t)),
         BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, text_end_high,
                  /*true-skip=*/0, /*false-skip=*/3),
         BPF_STMT(BPF_LD + BPF_W + BPF_ABS, offsetof(struct seccomp_data, instruction_pointer)),
-        BPF_JUMP(BPF_JMP + BPF_JGE + BPF_K, text_end_low,
+        BPF_JUMP(BPF_JMP + BPF_JGT + BPF_K, text_end_low,
                  /*true-skip=*/0, /*false-skip=*/1),
         BPF_STMT(BPF_RET + BPF_K, SECCOMP_RET_TRAP),
 
