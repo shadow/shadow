@@ -44,3 +44,6 @@ add_subdirectory(2210)
 add_subdirectory(3100)
 add_subdirectory(3148)
 add_subdirectory(3650)
+
+add_linux_tests(BASENAME file-io COMMAND ../../target/debug/test_file_io)
+add_shadow_tests(BASENAME file-io)

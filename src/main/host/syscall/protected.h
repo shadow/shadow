@@ -26,12 +26,6 @@ typedef enum {
     TIMEOUT_RELATIVE,
 } TimeoutType;
 
-/* Amount of data to transfer between Shadow and the plugin for each
- * send/recv or read/write syscall. It would be more efficient to dynamically
- * compute how much we can read/write rather than using this static size.
- * TODO: remove this when we switch to dynamic size calculations. */
-#define SYSCALL_IO_BUFSIZE (1024 * 1024 * 10) // 10 MiB
-
 /* Use this to define the syscalls that a particular handler implements.
  * The functions defined with this macro should never be called outside
  * of syscall_handler.c. */
