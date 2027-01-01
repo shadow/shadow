@@ -245,8 +245,7 @@ where
                 let rv = SyscallVal::<'_, RV>::new(*x, self.args, self.options, self.mem);
                 write!(f, "{rv}")
             }
-            SyscallResult::Err(SyscallError::Failed(failed)) => {
-                let errno = failed.errno;
+            SyscallResult::Err(SyscallError::Failed { errno, .. }) => {
                 let rv = SyscallReg::from(errno.to_negated_i64());
                 let rv = SyscallVal::<'_, RV>::new(rv, self.args, self.options, self.mem);
                 write!(f, "{rv} ({errno})")
@@ -254,7 +253,7 @@ where
             SyscallResult::Err(SyscallError::Native) => {
                 write!(f, "<native>")
             }
-            SyscallResult::Err(SyscallError::Blocked(_)) => {
+            SyscallResult::Err(SyscallError::Blocked { .. }) => {
                 write!(f, "<blocked>")
             }
         }

@@ -34,18 +34,13 @@ SyscallReturn _syscallhandler_readHelper(SyscallHandler* sys, int fd, UntypedFor
     /* Some logic depends on the descriptor type. */
     LegacyFileType dType = legacyfile_getType(desc);
 
-    /* We can only seek on files, otherwise its a pipe error. */
-    if (dType != DT_FILE && offset != 0) {
-        return syscallreturn_makeDoneErrno(ESPIPE);
-    }
-
-    /* Divert io on sockets to socket handler to pick up special checks. */
-    if (dType == DT_TCPSOCKET) {
+    /* We only use this legacy handler for legacy regular files. */
+    if (dType != DT_FILE) {
         panic("Should have handled this in the rust syscall handler");
     }
 
     /* Now it's an error if the descriptor is closed. */
-    int errorCode = _syscallhandler_validateLegacyFile(desc, DT_NONE);
+    int errorCode = _syscallhandler_validateLegacyFile(desc, DT_FILE);
     if (errorCode != 0) {
         return syscallreturn_makeDoneErrno(-errorCode);
     }
@@ -58,26 +53,14 @@ SyscallReturn _syscallhandler_readHelper(SyscallHandler* sys, int fd, UntypedFor
     utility_alwaysAssert(buf != NULL);
 
     ssize_t result = 0;
-    switch (dType) {
-        case DT_FILE:
-            if (!doPread) {
-                utility_debugAssert(offset == 0);
-                result = regularfile_read(
-                    (RegularFile*)desc, rustsyscallhandler_getHost(sys), buf, bufSize);
-            } else {
-                result = regularfile_pread(
-                    (RegularFile*)desc, rustsyscallhandler_getHost(sys), buf, bufSize, offset);
-            }
-            break;
-        case DT_TCPSOCKET:
-            // We already diverted these to the socket handler above.
-            utility_debugAssert(0);
-            break;
-        case DT_EPOLL:
-        default:
-            warning("read(%d) not yet implemented for descriptor type %i", fd, (int)dType);
-            result = -ENOTSUP;
-            break;
+
+    if (!doPread) {
+        utility_debugAssert(offset == 0);
+        result = regularfile_read(
+            (RegularFile*)desc, rustsyscallhandler_getHost(sys), buf, bufSize);
+    } else {
+        result = regularfile_pread(
+            (RegularFile*)desc, rustsyscallhandler_getHost(sys), buf, bufSize, offset);
     }
 
     if (result > 0) {
@@ -90,19 +73,7 @@ SyscallReturn _syscallhandler_readHelper(SyscallHandler* sys, int fd, UntypedFor
     free(buf);
     buf = NULL;
 
-    if (result == -EWOULDBLOCK && !(legacyfile_getFileStatusFlags(desc) & O_NONBLOCK)) {
-        /* Blocking for file io will lock up the plugin because we don't
-         * yet have a way to wait on file descriptors. */
-        if (dType == DT_FILE) {
-            error("Indefinitely blocking a read of %zu bytes on file %i at "
-                  "offset %li",
-                  reqBufSize, fd, offset);
-        }
-
-        /* We need to block until the descriptor is ready to read. */
-        return syscallreturn_makeBlockedOnLegacyFile(
-            desc, FileState_READABLE, legacyfile_supportsSaRestart(desc));
-    }
+    utility_alwaysAssert(result != -EWOULDBLOCK);
 
     return syscallreturn_makeDoneI64(result);
 }
@@ -120,18 +91,13 @@ SyscallReturn _syscallhandler_writeHelper(SyscallHandler* sys, int fd, UntypedFo
     /* Some logic depends on the descriptor type. */
     LegacyFileType dType = legacyfile_getType(desc);
 
-    /* We can only seek on files, otherwise its a pipe error. */
-    if (dType != DT_FILE && offset != 0) {
-        return syscallreturn_makeDoneErrno(ESPIPE);
-    }
-
-    /* Divert io on sockets to socket handler to pick up special checks. */
-    if (dType == DT_TCPSOCKET) {
+    /* We only use this legacy handler for legacy regular files. */
+    if (dType != DT_FILE) {
         panic("Should have handled this in the rust syscall handler");
     }
 
     /* Now it's an error if the descriptor is closed. */
-    gint errorCode = _syscallhandler_validateLegacyFile(desc, DT_NONE);
+    gint errorCode = _syscallhandler_validateLegacyFile(desc, DT_FILE);
     if (errorCode != 0) {
         return syscallreturn_makeDoneErrno(-errorCode);
     }
@@ -149,42 +115,17 @@ SyscallReturn _syscallhandler_writeHelper(SyscallHandler* sys, int fd, UntypedFo
 
     ssize_t result = 0;
 
-    switch (dType) {
-        case DT_FILE:
-            if (!doPwrite) {
-                utility_debugAssert(offset == 0);
-                result = regularfile_write((RegularFile*)desc, buf, bufSize);
-            } else {
-                result = regularfile_pwrite((RegularFile*)desc, buf, bufSize, offset);
-            }
-            break;
-        case DT_TCPSOCKET:
-            // We already diverted these to the socket handler above.
-            utility_debugAssert(0);
-            break;
-        case DT_EPOLL:
-        default:
-            warning("write(%d) not yet implemented for descriptor type %i", fd, (int)dType);
-            result = -ENOTSUP;
-            break;
+    if (!doPwrite) {
+        utility_debugAssert(offset == 0);
+        result = regularfile_write((RegularFile*)desc, buf, bufSize);
+    } else {
+        result = regularfile_pwrite((RegularFile*)desc, buf, bufSize, offset);
     }
 
     free(buf);
     buf = NULL;
 
-    if (result == -EWOULDBLOCK && !(legacyfile_getFileStatusFlags(desc) & O_NONBLOCK)) {
-        /* Blocking for file io will lock up the plugin because we don't
-         * yet have a way to wait on file descriptors. */
-        if (dType == DT_FILE) {
-            error("Indefinitely blocking a write of %zu bytes on file %i at "
-                  "offset %li",
-                  reqBufSize, fd, offset);
-        }
-
-        /* We need to block until the descriptor is ready to write. */
-        return syscallreturn_makeBlockedOnLegacyFile(
-            desc, FileState_WRITABLE, legacyfile_supportsSaRestart(desc));
-    }
+    utility_alwaysAssert(result != -EWOULDBLOCK);
 
     return syscallreturn_makeDoneI64(result);
 }

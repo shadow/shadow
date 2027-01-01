@@ -7,8 +7,9 @@ use shadow_shim_helper_rs::syscall_types::ForeignPtr;
 
 use crate::core::worker::Worker;
 use crate::host::syscall::handler::{SyscallContext, SyscallHandler};
-use crate::host::syscall::types::SyscallError;
+use crate::host::syscall::types::{ResumeFn, SyscallError};
 use crate::host::timer::Timer;
+use crate::host::watcher::WatchList;
 
 fn kernel_old_itimerval_from_timer(timer: &Timer) -> linux_api::time::kernel_old_itimerval {
     linux_api::time::kernel_old_itimerval {
@@ -288,33 +289,31 @@ impl SyscallHandler {
             return Ok(());
         }
 
-        // Condition will exist after a wakeup.
-        let expected_wakeup_time = {
-            let Some(cond) = &ctx.pending_cond else {
-                // Didn't sleep yet; block the thread now.
-                return Err(SyscallError::new_blocked_until(abs_wakeup_time, false));
-            };
+        // We are going to sleep, here is the logic for after we wake up.
+        let resume_fn = ResumeFn::new(move |ctx: &mut SyscallContext| {
+            // Refresh the current time.
+            let now = Worker::current_time().unwrap();
 
-            // Woke up from sleep. We must have set a timeout to sleep.
-            cond.timeout().unwrap()
-        };
+            if abs_wakeup_time <= now {
+                // Successful sleep and wakeup!
+                Ok(().into())
+            } else {
+                // Possibly write out the remaining time until the expected wakeup.
+                if !remain_ptr.is_null() && !flags.contains(ClockNanosleepFlags::TIMER_ABSTIME) {
+                    let remain_time =
+                        linux_api::time::timespec::try_from(abs_wakeup_time - now).unwrap();
+                    ctx.objs
+                        .process
+                        .memory_borrow_mut()
+                        .write(remain_ptr, &remain_time)?;
+                }
 
-        if expected_wakeup_time <= now {
-            // Successful sleep and wakeup!
-            Ok(())
-        } else {
-            // Possibly write out the remaining time until the expected wakeup.
-            if !remain_ptr.is_null() && !flags.contains(ClockNanosleepFlags::TIMER_ABSTIME) {
-                let remain_time =
-                    linux_api::time::timespec::try_from(expected_wakeup_time - now).unwrap();
-                ctx.objs
-                    .process
-                    .memory_borrow_mut()
-                    .write(remain_ptr, &remain_time)?;
+                // Encodes that we were interrupted, return EINTR to the managed process.
+                Err(SyscallError::new_interrupted(false))
             }
+        });
 
-            // Encodes that we were interrupted but will return EINTR to the plugin.
-            Err(SyscallError::new_interrupted(false))
-        }
+        let events = WatchList::new().with_timeout(abs_wakeup_time).with_signal();
+        Err(SyscallError::new_blocked_on(events, resume_fn, false))
     }
 }

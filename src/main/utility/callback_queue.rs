@@ -103,9 +103,10 @@ impl Drop for CallbackQueue {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, PartialOrd)]
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
 struct HandleId(u32);
 
+#[derive(Debug)]
 #[must_use = "Stops listening when the handle is dropped"]
 /// A handle is used to stop listening for events. The listener will receive events until the handle
 /// is dropped, or [`stop_listening()`](Self::stop_listening) is called.

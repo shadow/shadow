@@ -10,6 +10,7 @@ use crate::core::work::task::TaskRef;
 use crate::core::worker::Worker;
 use crate::utility::{Magic, ObjectCounter};
 
+#[derive(Debug)]
 pub struct Timer {
     magic: Magic<Self>,
     _counter: ObjectCounter,
@@ -28,6 +29,19 @@ struct TimerInternal {
     next_expire_id: u64,
     min_valid_expire_id: u64,
     on_expire: Box<dyn Fn(&Host) + Send + Sync>,
+}
+
+impl std::fmt::Debug for TimerInternal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TimerInternal")
+            .field("next_expire_time", &self.next_expire_time)
+            .field("expire_interval", &self.expire_interval)
+            .field("expiration_count", &self.expiration_count)
+            .field("next_expire_id", &self.next_expire_id)
+            .field("min_valid_expire_id", &self.min_valid_expire_id)
+            .field("on_expire", &"<opaque fn()>")
+            .finish()
+    }
 }
 
 impl TimerInternal {
