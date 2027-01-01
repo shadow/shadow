@@ -214,7 +214,7 @@ jobs:
       # 65536k. github's default docker seccomp policy seems to disallow
       # process_vm_readv and process_vm_writev; disable it altogether. See
       # https://docs.docker.com/engine/security/seccomp/
-      options: '--shm-size=1024g --security-opt seccomp=unconfined'
+      options: '--shm-size=1024g --security-opt seccomp=unconfined --security-opt apparmor=unconfined'
 
     strategy:
       matrix:
@@ -352,7 +352,7 @@ jobs:
       # 65536k. github's default docker seccomp policy seems to disallow
       # process_vm_readv and process_vm_writev; disable it altogether. See
       # https://docs.docker.com/engine/security/seccomp/
-      options: '--shm-size=1024g --security-opt seccomp=unconfined'
+      options: '--shm-size=1024g --security-opt seccomp=unconfined --security-opt apparmor=unconfined'
 
     steps:
       - run: apt-get update
@@ -435,7 +435,7 @@ jobs:
       # 65536k. github's default docker seccomp policy seems to disallow
       # process_vm_readv and process_vm_writev; disable it altogether. See
       # https://docs.docker.com/engine/security/seccomp/
-      options: '--shm-size=1024g --security-opt seccomp=unconfined'
+      options: '--shm-size=1024g --security-opt seccomp=unconfined --security-opt apparmor=unconfined'
 
     steps:
       - run: apt-get update
@@ -515,7 +515,7 @@ jobs:
       # 65536k. github's default docker seccomp policy seems to disallow
       # process_vm_readv and process_vm_writev; disable it altogether. See
       # https://docs.docker.com/engine/security/seccomp/
-      options: '--shm-size=1024g --security-opt seccomp=unconfined'
+      options: '--shm-size=1024g --security-opt seccomp=unconfined --security-opt apparmor=unconfined'
 
     steps:
       - run: apt-get update
